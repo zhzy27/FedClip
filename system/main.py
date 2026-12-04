@@ -668,7 +668,10 @@ def run(args):
             args.global_model = f'{resnet18_factory}(in_channels=3, num_classes=args.num_classes, base_width={resnet18_widths}, input_size={input_size}, feature_dim=args.feature_dim)'
         else:
             raise NotImplementedError
-        if args.algorithm == 'FedMultiGroupProj' and getattr(args, 'multi_svd', False):
+        if args.algorithm == 'FedMultiGroupProj' and getattr(args, 'multi_svd', False) and args.model_family == 'Decom_resnet18_5':
+            args.models = [args.global_model.replace('ratio_LR=1.0', f'ratio_LR={rate}')
+                           for rate in args.multi_svd_effective_ratios]
+        elif args.algorithm == 'FedMultiGroupProj' and getattr(args, 'multi_svd', False):
             # Descriptions only: the SVD engine constructs one full public
             # mother and decomposes copies, never random per-capacity shells.
             from utils.multi_group_svd import factorized_layers, DEFAULT_FACTORIZED_LAYERS

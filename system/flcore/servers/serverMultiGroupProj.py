@@ -25,6 +25,7 @@ from utils import multi_last_epoch_proto as post_proto
 from utils import multi_group_head as heads
 from utils import multi_rank_partition as rank_aggregation
 from utils import multi_fc1_rank as fc1_rank
+from utils import multi_resnet_svd as resnet
 from utils import multi_clip_alignment as clip_alignment
 
 
@@ -83,6 +84,8 @@ class FedMultiGroupProj(Server):
         self.round_records = []
         if fc1_rank.uses_shared_download(args):
             self.fc1_download_records = []
+        if resnet.enabled(args):
+            self.resnet_download_records = []
         seed_control(args)  # AFTER base Client's historical manual_seed(0).
         self.training_start_rng = rng_state()
         rank_aggregation.initialize(self)
@@ -93,8 +96,10 @@ class FedMultiGroupProj(Server):
               f'{args.multi_group_mode}; beta={args.multi_group_weight}, tau={args.group_softmax_tau}')
         if svd.enabled(args):
             print(f'MultiSVD initialization={svd.initialization_protocol(args)}; initial_sha256={self.initial_hash}')
-        objective = ('CE + original Frobenius; heterogeneous SVD CNN including classifier' if svd.enabled(args) and args.is_regular else
-                     'CE; heterogeneous SVD CNN including classifier' if svd.enabled(args) else 'CE only; full CNN including classifier')
+        objective = ('CE + original Frobenius' if svd.enabled(args) and args.is_regular else 'CE')
+        if getattr(args, 'multi_clip_mse_lambda', 0.):
+            objective += ' + CLIP text MSE'
+        objective += f'; {args.model_family} including classifier'
         print(f'{objective}; SGD lr={self.learning_rate}, momentum=0, weight_decay=0; '
               f'clip={args.local_grad_clip}; each client K x epochs={self.K*self.local_epochs} data epochs/round')
         print('Buffers are client-local; only named_parameters uploaded/aggregated. Fixed membership chooses deployment, never test/CE selection.')
@@ -204,9 +209,13 @@ class FedMultiGroupProj(Server):
             print(f'\n{"="*76}\nFedMultiGroupProj phase={phase}, loop_round={loop}, completed_train_count={loop+1}; N={self.num_clients} x K={self.K}\n{"="*76}')
             self.selected_clients = self.select_clients()
             fc1_download = fc1_rank.Download(self) if fc1_rank.uses_shared_download(self.args) else None
+            resnet_download = resnet.Download() if resnet.enabled(self.args) else None
+            download_started = time.perf_counter()
             for client in self.clients:
                 if heads.enabled(self.args):heads.bind_roles(client,self)
-                if fc1_download is None:
+                if resnet_download is not None:
+                    client.set_parameters(self.global_model_set, loop, resnet_download=resnet_download)
+                elif fc1_download is None:
                     client.set_parameters(self.global_model_set, loop)
                 else:
                     client.set_parameters(self.global_model_set, loop, fc1_svd=fc1_download.svd)
@@ -216,6 +225,10 @@ class FedMultiGroupProj(Server):
                     bind_assignment(client,self)
             if fc1_download is not None:
                 fc1_download.triplet = None
+            if resnet_download is not None:
+                if str(self.device).startswith('cuda'):
+                    torch.cuda.synchronize(self.device)
+                resnet_download.record(self, time.perf_counter() - download_started)
             rank_aggregation.observe(self,'client_download_svd')
             from utils.multi_fc1_tail_scale import persist as persist_tail_scale
             persist_tail_scale(self)

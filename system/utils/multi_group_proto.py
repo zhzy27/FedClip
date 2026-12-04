@@ -36,17 +36,20 @@ class Features:
     def __init__(self,model,position='classifier_input'):
         self.model=model;self.position=position;self.value=None;self.calls=0
     def __enter__(self):
-        if not isinstance(getattr(self.model,'fc3',None),torch.nn.Linear):raise ValueError('Need the actual fc3 linear classifier')
+        from utils.multi_group_svd import classifier
+        head = classifier(self.model)
+        if not isinstance(head,torch.nn.Linear):raise ValueError('Need the actual linear classifier')
+        self.feature_dim = head.in_features
         def capture(module,inputs):
             self.calls+=1;self.value=inputs[0].clone()  # Keep the student graph.
         def capture_base(module,inputs,output):
             self.calls+=1;self.value=output.clone()  # head's ReLU may modify output IN PLACE.
-        if self.position=='classifier_input':self.hook=self.model.fc3.register_forward_pre_hook(capture)
+        if self.position=='classifier_input':self.hook=head.register_forward_pre_hook(capture)
         elif self.position=='base_output':self.hook=self.model.base.register_forward_hook(capture_base)
         else:raise ValueError('Unknown auxiliary feature position')
         return self
     def get(self):
-        if self.calls!=1 or self.value.ndim!=2 or self.value.shape[1]!=self.model.fc3.in_features:
+        if self.calls!=1 or self.value.ndim!=2 or self.value.shape[1]!=self.feature_dim:
             raise RuntimeError('Expected exactly one selected auxiliary feature per original forward')
         if not torch.isfinite(self.value).all():raise FloatingPointError('Nonfinite auxiliary features')
         return self.value

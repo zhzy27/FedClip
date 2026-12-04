@@ -24,10 +24,12 @@ def pre_train(args):return args.multi_proto_mode=='global_pre_train'
 
 
 def validate(args):
+    from utils.multi_resnet_svd import enabled as resnet_enabled
+
     if args.algorithm!='FedMultiGroupProj' or args.num_server_models!=1 or args.multi_group_mode!='group_avg_only':
         raise ValueError('multi_avg_proto_ablation requires FedMultiGroupProj K1 group_avg_only (all clients Avg)')
-    if args.model_family!='Decom_CNN-5-512' or args.target_head_mode!='shared' or args.target_local_schedule!='joint':
-        raise ValueError('Avg prototype ablation requires matching Hyper_CNN_512, shared head and joint')
+    if (args.model_family!='Decom_CNN-5-512' and not resnet_enabled(args)) or args.target_head_mode!='shared' or args.target_local_schedule!='joint':
+        raise ValueError('K1 Avg ablation requires a supported CNN/ResNet, shared head and joint training')
     if (getattr(args,'multi_kd_mode','none')!='none' or getattr(args,'target_prox_mu',0.)
             or getattr(args,'target_head_l2_lambda',0.) or getattr(args,'target_z2_lambda',0.)
             or getattr(args,'target_c0_replay_mode','none')!='none'):
@@ -35,7 +37,7 @@ def validate(args):
     if (getattr(args,'multi_warmup_rounds',0) or getattr(args,'multi_group_file','') or
             getattr(args,'multi_group_publish','') or getattr(args,'multi_group_wait_seconds',0.)):
         raise ValueError('K1 all-client Avg has no warmup or grouping files/publication/waiting')
-    if args.multi_proto_mode not in ('none','global_last_epoch','global_pre_train') or args.multi_proto_loss!='mse':
+    if args.multi_proto_mode not in ('none','global_last_epoch','global_pre_train') or (args.multi_proto_loss!='mse' and not resnet_enabled(args)):
         raise ValueError('This ablation supports only none/global_last_epoch with MSE; no Z2 or group-priority protocol')
     if not math.isfinite(args.multi_proto_lambda) or args.multi_proto_lambda<0:
         raise ValueError('multi_proto_lambda must be finite and nonnegative')
@@ -71,6 +73,8 @@ def validate(args):
 
 
 def protocol(args):
+    from utils.multi_resnet_svd import enabled as resnet_enabled
+
     if extended(args):
         return extended_protocol(args)
     return dict(name='single_model_Avg_global_last_epoch_v1',
@@ -89,7 +93,7 @@ def protocol(args):
         gradient_mean_unit='one pre-clip total L2 norm / clipping coefficient per SGD step; trigger fraction per step',
         sample_order='private SHA256(single-avg-proto-v1:seed:loop:client_id) Torch Generator; identical across all eight configurations',
         initialization='independent mother option multi_svd_init, shared by full/SVD; only initial recovery for full training',
-        classification='original fc3; prototypes never used at inference',
+        classification='shared ResNet linear head' if resnet_enabled(args) else 'original fc3; prototypes never used at inference',
         interpretation='parameter aggregation PLUS class prototypes; mechanism ablation, not full FedProto; dense and low-rank capacities differ')
 
 
@@ -264,6 +268,7 @@ def train(client,column=0,*,multicolumn=False):
     from utils.multi_group_proto import Features,encode_packet
     from utils import multi_group_svd as svd
     from utils import multi_fc1_rank as fc1_rank
+    from utils import multi_resnet_svd as resnet
     from contextlib import nullcontext
     if (not multicolumn and client.K!=1) or client.download_round is None or client.upload_round==client.download_round:
         raise RuntimeError('Require one fresh K1 download before training')
@@ -273,7 +278,7 @@ def train(client,column=0,*,multicolumn=False):
         from torch.nn.functional import mse_loss
         clip_anchors = client.clip_text_anchors
         clip_sum = weighted_clip_sum = 0.
-    feature_position = 'base_output' if clip_lambda else args.multi_proto_feature
+    feature_position = 'base_output' if clip_lambda or resnet.enabled(args) else args.multi_proto_feature
     params=[p for p in model.parameters() if p.requires_grad]
     if [id(p) for p in params]!=[id(p) for g in optimizer.param_groups for p in g['params']]:
         raise RuntimeError('Optimizer bound to stale local parameters')
@@ -300,9 +305,12 @@ def train(client,column=0,*,multicolumn=False):
             raise RuntimeError('Only previous-round global prototypes may train this round')
         if proto and client.download_round>0 and bank is None:raise RuntimeError('Missing previous-round global prototypes')
     can_use=proto and bank is not None and client.download_round+1>=args.multi_proto_start_round
-    collector=LastEpochStats(model.fc3.out_features,model.fc3.in_features) if proto and (multicolumn or not pre_train(args)) else None
+    head = svd.classifier(model)
+    collector=LastEpochStats(head.out_features,head.in_features) if proto and (multicolumn or not pre_train(args)) else None
     loader=client.load_train_data(model_column=column) if multicolumn else client.load_train_data()
     schedule = fc1_rank.Schedule(client, model.fc1, len(loader), optimizer) if fc1_rank.uses_local_schedule(args) else None
+    if resnet.enabled(args) and resnet.scheduled_layers(args):
+        schedule = resnet.Schedule(client, model, len(loader), optimizer)
     started=time.perf_counter();model.train()
     ce_sum=f_sum=mse_sum=weighted_sum=total_sum=feature_norm=feature_square=norm_sum=coef_sum=0.
     visits=steps=valid_visits=triggered=observed=0
@@ -369,7 +377,7 @@ def train(client,column=0,*,multicolumn=False):
         train_seconds=train_seconds,raw_mse=mse_sum/visits,weighted_mse=weighted_sum/visits,total_loss=total_sum/visits,
         feature_position=feature_position,train_feature_l2_mean=feature_norm/observed if observed else None,
         train_feature_square_mean=feature_square/observed if observed else None,
-        head_weight_l2_norm=float(model.fc3.weight.detach().norm()),
+        head_weight_l2_norm=float(head.weight.detach().norm()),
         pre_clip_grad_norm_mean_per_step=norm_sum/steps if args.multi_proto_diagnostics else None,
         clip_coefficient_mean_per_step=coef_sum/steps if args.multi_proto_diagnostics else None,
         clip_trigger_fraction=triggered/steps if args.multi_proto_diagnostics else None,

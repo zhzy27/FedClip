@@ -18,7 +18,7 @@ class clientMultiGroupSVD(clientMultiGroupProj):
         self.full_uploads, self.download_starts, self.capacity_metadata = [], [], []
 
     @torch.no_grad()
-    def set_parameters(self, servers, loop_round, *, fc1_svd=None):
+    def set_parameters(self, servers, loop_round, *, fc1_svd=None, resnet_download=None):
         if len(servers) != self.K:
             raise ValueError('Incomplete K-model SVD download')
         from utils.cnn512_reporting import model_digest
@@ -35,7 +35,9 @@ class clientMultiGroupSVD(clientMultiGroupProj):
         for column, server in enumerate(servers):
             # One real legacy decomposition of this column's actual mother.
             model = copy.deepcopy(server)
-            if fc1_svd is not None:
+            if resnet_download is not None:
+                resnet_download.decompose(model, self.rank_rate)
+            elif fc1_svd is not None:
                 model.decom_larger_model(self.rank_rate, fc1_svd_provider=fc1_svd)
             elif five.enabled(self.args):
                 observation={}

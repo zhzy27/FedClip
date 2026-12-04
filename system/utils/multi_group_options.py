@@ -45,6 +45,9 @@ def group_sizes(value, n, k):
 
 
 def validate_multi_group(args):
+    from utils import multi_resnet_svd as resnet
+    if args.algorithm == 'FedMultiGroupProj' and resnet.enabled(args):
+        args.multi_avg_proto_ablation = True
     from utils.multi_group_head import validate as validate_heads
     validate_heads(args)
     from utils.multi_group_svd import validate_svd, enabled
@@ -100,9 +103,10 @@ def validate_multi_group(args):
         raise ValueError('Nondefault polling interval requires waiting to be enabled')
     if args.multi_group_publish and args.multi_group_file:
         raise ValueError('Publish or reuse a group file, not both in one run')
-    if (args.model_family != ('Decom_CNN-5-512' if enabled(args) or getattr(args,'multi_avg_proto_ablation',False) else 'CNN-512')
-            or args.dataset != 'Cifar100' or args.num_classes != 100):
-        raise ValueError('FedMultiGroupProj currently supports complete CNN-512, RGB32 CIFAR-100/100 classes')
+    expected_model = resnet.FAMILY if resnet.enabled(args) else (
+        'Decom_CNN-5-512' if enabled(args) or getattr(args,'multi_avg_proto_ablation',False) else 'CNN-512')
+    if args.model_family != expected_model or args.dataset != 'Cifar100' or args.num_classes != 100:
+        raise ValueError(f'FedMultiGroupProj requires {expected_model} and RGB32 CIFAR-100/100 classes for this configuration')
     for key in ('num_clients', 'num_server_models', 'batch_size', 'local_epochs', 'eval_gap',
                 'control_test_batch_size', 'multi_cluster_restarts', 'multi_cluster_iterations'):
         value = getattr(args, key)
@@ -177,6 +181,9 @@ def validate_multi_group(args):
             args.multi_requested_config['multi_svd_factorized_layers'] = args.multi_svd_factorized_layers
         if getattr(args, 'multi_svd_factorized_layers', None) is not None or getattr(args, 'multi_fc1_local_mode', 'full') != 'full':
             args.multi_requested_config['multi_fc1_local_mode'] = getattr(args, 'multi_fc1_local_mode', 'full')
+        if resnet.enabled(args):
+            args.multi_requested_config.update({key: getattr(args, key, None) for key in
+                ('multi_resnet_local_mode', 'multi_resnet_schedule_layers')})
         if getattr(args,'multi_last_epoch_protocol',False):
             args.multi_requested_config.update({key:getattr(args,key,None) for key in
                 ('multi_last_epoch_protocol','multi_proto_scope','multi_group_reuse_policy')})

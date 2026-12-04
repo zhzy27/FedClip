@@ -59,12 +59,7 @@ def conv1x1(in_planes: int, out_planes: int, stride: int = 1) -> nn.Conv2d:
 
 
 class FactorizedConv(nn.Module):
-    """Spatially factorized convolution with every configured rank active.
-
-    Rank heterogeneity is represented only by the fixed ``rank_rate`` used to
-    size ``conv_u`` and ``conv_v``. Training never samples or masks rank
-    components, matching the low-rank CNN implementation.
-    """
+    """Spatially factorized convolution with an optional local training prefix."""
 
     def __init__(self, in_channels, out_channels, rank_rate, padding=None, stride=1, kernel_size=3, bias=False):
         super(FactorizedConv, self).__init__()
@@ -122,10 +117,23 @@ class FactorizedConv(nn.Module):
             bound = 1.0 / math.sqrt(fan_in)
             nn.init.uniform_(self.bias, -bound, bound)
 
+    def _active_factors(self):
+        u, v = self.conv_u, self.conv_v
+        prefix = getattr(self, '_training_rank_prefix', None)
+        if prefix is None:
+            return u, v
+        active, frozen = prefix
+        if not frozen:
+            return u[:, :active], v[:active, :]
+        return (torch.cat((u[:, :frozen].detach(), u[:, frozen:active]), dim=1),
+                torch.cat((v[:frozen, :].detach(), v[frozen:active, :]), dim=0))
+
     def forward(self, x):
+        u, v = self._active_factors()
+        rank = v.shape[0]
         # 空间分解: 1xK + Kx1
         # 垂直卷积 (1xK)
-        weight_v = self.conv_v.T.reshape(self.in_channels, self.kernel_size, 1, self.rank).permute(3, 0, 2, 1)
+        weight_v = v.T.reshape(self.in_channels, self.kernel_size, 1, rank).permute(3, 0, 2, 1)
         out = F.conv2d(
             x, weight_v, None,
             stride=(1, self.stride),
@@ -135,7 +143,7 @@ class FactorizedConv(nn.Module):
         )
 
         # 水平卷积 (Kx1)  不显示reshpe权重
-        weight_u = self.conv_u.reshape(self.out_channels, self.kernel_size, self.rank, 1).permute(0, 2, 1, 3)
+        weight_u = u.reshape(self.out_channels, self.kernel_size, rank, 1).permute(0, 2, 1, 3)
         out = F.conv2d(
             out, weight_u, self.bias,
             stride=(self.stride, 1),
@@ -146,7 +154,8 @@ class FactorizedConv(nn.Module):
         return out
 
     def frobenius_loss(self):
-        return torch.sum((self.conv_u @ self.conv_v) ** 2)
+        u, v = self._active_factors()
+        return torch.sum((u @ v) ** 2)
 
     def reconstruct_full_weight(self):
         """重建完整的卷积核权重 (用于聚合)"""
@@ -166,7 +175,7 @@ class FactorizedConv(nn.Module):
 
 
 # 卷积层分解函数 (FedHM兼容)
-def Decom_COV(conv_model, ratio_LR=0.5):
+def Decom_COV(conv_model, ratio_LR=0.5, *, svd_provider=None):
     if isinstance(conv_model, FactorizedConv):
         return conv_model
 
@@ -199,7 +208,7 @@ def Decom_COV(conv_model, ratio_LR=0.5):
     A = W.permute(0, 2, 1, 3).reshape(out_planes * kernel_size, in_planes * kernel_size)
 
     # SVD分解
-    U, S, Vh = torch.linalg.svd(A, full_matrices=False)
+    U, S, Vh = torch.linalg.svd(A, full_matrices=False) if svd_provider is None else svd_provider(A)
 
     # 计算截断秩
     rank = factorized_cov.rank

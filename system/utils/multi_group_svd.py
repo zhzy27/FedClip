@@ -1,13 +1,16 @@
-"""Optional heterogeneous Hyper_CNN path; all SVD/F operations use legacy code."""
+"""Heterogeneous CNN and ResNet capacity, initialization and checkpoint handling."""
 import copy
 import math
 from pathlib import Path
+from utils import multi_resnet_svd as resnet
 
 DEFAULT_RATIOS = (.9, .37, .35, .25, .15)
 DEFAULT_FACTORIZED_LAYERS = ('conv2', 'fc1', 'fc2')
 
 
 def factorized_layers(args):
+    if resnet.enabled(args):
+        return resnet.LAYERS
     value = getattr(args, 'multi_svd_factorized_layers', None)
     if value is None:
         return DEFAULT_FACTORIZED_LAYERS
@@ -26,6 +29,7 @@ def hyper_model(args):
 
 
 def add_svd_arguments(parser):
+    resnet.add_arguments(parser)
     from utils.multi_fc1_rank import add_options as add_fc1_options
     add_fc1_options(parser)
     parser.add_argument('--multi_svd_factorized_layers', default=None,
@@ -38,8 +42,8 @@ def add_svd_arguments(parser):
     add_tail_scale_options(parser)
     from utils.multi_rank_partition import add_options
     add_options(parser)
-    parser.add_argument('--multi_svd', action='store_true', help='Heterogeneous Hyper_CNN SVD capacities; old full CNN default unchanged')
-    parser.add_argument('--multi_svd_ratios', default=None, help='Comma-separated rank rates in (0,1]; default .9,.37,.35,.25,.15')
+    parser.add_argument('--multi_svd', action='store_true', help='Heterogeneous CNN or ResNet-18 SVD capacities')
+    parser.add_argument('--multi_svd_ratios', default=None, help='Comma-separated rank rates in (0,1]; defaults depend on the model family')
     parser.add_argument('--multi_svd_assignment', default=None, help='N capacity-level indices; default client_id modulo number of levels')
     parser.add_argument('--multi_svd_diagnostics', type=int, choices=[0, 1], default=1,
                         help='Observe truncation/local/global distances without changing training RNG')
@@ -57,6 +61,7 @@ def validate_svd(args):
     if width!=2000 and getattr(args,'model_family','')!='Decom_CNN-5-512':
         raise ValueError('Nondefault cnn_hidden_width is supported only by Decom_CNN-5-512 / Hyper_CNN_512')
     active = enabled(args)
+    resnet.validate(args)
     if factorized_layers(args) != DEFAULT_FACTORIZED_LAYERS and not active:
         raise ValueError('Selective layer factorization requires --multi_svd')
     if not active:
@@ -74,8 +79,8 @@ def validate_svd(args):
                 or getattr(args, 'multi_svd_init_rank_rate', .15) != .15):
             raise ValueError('SVD capacity/diagnostic options require --multi_svd')
         return
-    if args.algorithm != 'FedMultiGroupProj' or args.model_family != 'Decom_CNN-5-512':
-        raise ValueError('--multi_svd requires FedMultiGroupProj and Decom_CNN-5-512')
+    if args.algorithm != 'FedMultiGroupProj' or args.model_family not in ('Decom_CNN-5-512', resnet.FAMILY):
+        raise ValueError('--multi_svd requires FedMultiGroupProj with Decom_CNN-5-512 or Decom_resnet18_5')
     if not hasattr(args, 'multi_svd_diagnostics'):
         args.multi_svd_diagnostics = 1
     if args.multi_svd_diagnostics not in (0, 1):
@@ -96,7 +101,8 @@ def validate_svd(args):
         raise ValueError('SVD requires is_regular=0/1 and finite nonnegative regular_lamda')
     try:
         value = getattr(args, 'multi_svd_ratios', None)
-        ratios = list(DEFAULT_RATIOS) if value is None else [float(x) for x in (value.split(',') if isinstance(value,str) else value)]
+        defaults = resnet.DEFAULT_RATES if resnet.enabled(args) else DEFAULT_RATIOS
+        ratios = list(defaults) if value is None else [float(x) for x in (value.split(',') if isinstance(value,str) else value)]
         value = getattr(args, 'multi_svd_assignment', None)
         assignment = ([i % len(ratios) for i in range(args.num_clients)] if value is None else
                       [int(x) for x in value.split(',')] if isinstance(value, str) else list(value))
@@ -106,6 +112,8 @@ def validate_svd(args):
         raise ValueError('SVD ratios must be distinct finite values in (0,1]')
     if len(assignment) != args.num_clients or any(type(i) is not int or not 0 <= i < len(ratios) for i in assignment):
         raise ValueError('SVD assignment must contain N valid capacity-level indices')
+    if resnet.scheduled_layers(args) and any(ratios[i] == 1. for i in assignment):
+        raise ValueError('ResNet rank freezing requires all assigned capacities to be low-rank')
     args.multi_svd_effective_ratios, args.multi_svd_effective_assignment = ratios, assignment
 
 
@@ -120,6 +128,8 @@ def capacity_protocol(args):
         grouping_parameter_scope='recovered_full_named_parameters_including_fc3_aliases_deduplicated',
         global_delta_scope='recovered_post_local_minus_full_download_server_including_SVD_truncation')
     if getattr(args,'cnn_hidden_width',2000)!=2000:value['model_hidden_width']=args.cnn_hidden_width
+    if resnet.enabled(args):
+        value.update(model_family=resnet.FAMILY, grouping_parameter_scope='recovered_full_named_parameters_including_head')
     return value
 
 
@@ -134,6 +144,8 @@ def initialization_protocol(args):
 
 
 def model_spec(args, ratio=1., model=None):
+    if resnet.enabled(args):
+        return resnet.model_spec(args, ratio)
     if hyper_model(args):
         width=model.fc1.out_features if model is not None else getattr(args,'cnn_hidden_width',2000)
         layers = getattr(model, 'factorized_layers', DEFAULT_FACTORIZED_LAYERS) if model is not None else factorized_layers(args)
@@ -154,6 +166,8 @@ def initial_model(args):
     from flcore.trainmodel.models import Hyper_CNN_512
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(args.seed)
+        if resnet.enabled(args):
+            return resnet.create_model(**model_spec(args)['model_kwargs'])
         if getattr(args, 'multi_svd_init', 'dense') == 'dense':
             return Hyper_CNN_512(**model_spec(args)['model_kwargs'])
         model = Hyper_CNN_512(**model_spec(args, args.multi_svd_init_rank_rate)['model_kwargs'])
@@ -196,12 +210,19 @@ def distance_squared(left, right):
 
 
 def model_capacity(model, full):
-    ranks = {name: dict(rank=getattr(getattr(model, name), 'rank', None),
-             parameter_shapes={n: list(p.shape) for n, p in getattr(model, name).named_parameters()})
-             for name in ('conv2', 'fc1', 'fc2')}
+    layers = DEFAULT_FACTORIZED_LAYERS if hasattr(model, 'fc3') else resnet.LAYERS
+    ranks = {}
+    for name in layers:
+        layer = model.get_submodule(name)
+        ranks[name] = dict(rank=getattr(layer, 'rank', None),
+                           parameter_shapes={n: list(p.shape) for n, p in layer.named_parameters()})
     return dict(rank_rate=model.ratio_LR, layers=ranks,
         trainable_parameter_count=sum(p.numel() for p in model.parameters() if p.requires_grad),
         recovered_parameter_count=sum(p.numel() for p in full.values()))
+
+
+def classifier(model):
+    return model.fc3 if hasattr(model, 'fc3') else model.head
 
 
 def client_payload(client, column, **metadata):
@@ -222,6 +243,7 @@ def client_payload(client, column, **metadata):
     if spectral.enabled(client.args):metadata['svd_spectral']=dict(policy=spectral.policy(client.args),download=getattr(client,'svd_spectral_latest',None))
     from utils import multi_fc1_rank as fc1_rank
     if fc1_rank.uses_local_schedule(client.args):metadata['fc1_rank_experiment']=fc1_rank.protocol(client.args)
+    if resnet.enabled(client.args):metadata['resnet_rank_experiment']=resnet.protocol(client.args)
     from utils import multi_svd_five_round as five
     if five.enabled(client.args):metadata['five_round_diagnostics']=dict(enabled=True,fixed_cohort=client.id%len(client.args.multi_svd_fixed_cohort_effective_ratios))
     from utils import single_avg_proto as avg_proto
@@ -254,9 +276,11 @@ def load_checkpoint(path, device='cpu'):
     state = rng_state()
     try:
         payload = torch.load(path, map_location=device, weights_only=False)
-        if payload['model_class'] != 'flcore.trainmodel.models.Hyper_CNN_512':
-            raise ValueError('Not a heterogeneous multi-group Hyper_CNN checkpoint')
-        model = Hyper_CNN_512(**payload['model_kwargs']).to(device)
+        constructors = {'flcore.trainmodel.models.Hyper_CNN_512': Hyper_CNN_512, resnet.MODEL_CLASS: resnet.create_model}
+        factory = constructors.get(payload['model_class'])
+        if factory is None:
+            raise ValueError('Not a supported heterogeneous multi-group checkpoint')
+        model = factory(**payload['model_kwargs']).to(device)
         model.load_state_dict(payload['state_dict'], strict=True)
         return model.eval(), payload
     finally:
@@ -285,6 +309,7 @@ def save_models(server):
     if spectral.enabled(server.args):common['svd_spectral_policy']=spectral.policy(server.args)
     from utils import multi_fc1_rank as fc1_rank
     if fc1_rank.uses_local_schedule(server.args):common['fc1_rank_experiment']=fc1_rank.protocol(server.args)
+    if resnet.enabled(server.args):common['resnet_rank_experiment']=resnet.protocol(server.args)
     from utils import multi_svd_five_round as five
     if five.enabled(server.args):common['five_round_diagnostics']=five.manifest(server)
     if getattr(server.args,'multi_last_epoch_protocol',False):

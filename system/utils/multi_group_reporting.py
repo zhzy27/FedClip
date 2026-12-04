@@ -18,6 +18,7 @@ from utils import single_avg_proto as avg_proto
 from utils import multi_last_epoch_proto as post_proto
 from utils import multi_group_head as _heads
 from utils import multi_fc1_rank as fc1_rank
+from utils import multi_resnet_svd as resnet
 
 
 def _weighted(rows):
@@ -204,11 +205,16 @@ def write_multi_manifest(server, path=None):
         freeze_scheduled = getattr(server.args, 'multi_fc1_local_mode', 'full').endswith('_frozen')
         freeze_observed = any(stage['frozen_prefix'] for row in server.training_records
                               for stage in row.get('fc1_stages', ()))
+        scheduled = list(resnet.scheduled_layers(server.args)) if resnet.enabled(server.args) else (['fc1'] if freeze_scheduled else [])
+        frozen = {layer for row in server.training_records for stage in row.get('resnet_rank_stages', ())
+                  if stage['batch_count'] for layer, rank in stage['frozen_prefix_ranks'].items() if rank > 0}
+        if freeze_observed:
+            frozen.add('fc1')
         values.update(svd_capacity_protocol=_heads.capacity_metadata(server.args),
             svd_initialization=svd.initialization_protocol(server.args),
             svd_layer_roles=dict(factorized_layers=factorized_layers,
-                scheduled_freeze_layers=['fc1'] if freeze_scheduled else [],
-                frozen_layers=['fc1'] if freeze_observed else [],
+                scheduled_freeze_layers=scheduled,
+                frozen_layers=[layer for layer in factorized_layers if layer in frozen],
                 frobenius_layers=factorized_layers if server.args.is_regular and server.args.regular_lamda > 0 else []),
             objective='CE_plus_original_Frobenius' if server.args.is_regular else 'CE_only',
             is_regular=server.args.is_regular, regular_lamda=server.args.regular_lamda,
@@ -241,6 +247,10 @@ def write_multi_manifest(server, path=None):
     from utils import multi_svd_five_round as five
     if five.enabled(server.args):values['five_round_diagnostics']=five.manifest(server)
     if fc1_rank.uses_local_schedule(server.args):values['fc1_rank_experiment']=fc1_rank.protocol(server.args)
+    if resnet.enabled(server.args):
+        values['resnet_rank_experiment'] = dict(resnet.protocol(server.args),
+            total_download_svd_calls=sum(row['svd_calls'] for row in server.resnet_download_records),
+            total_download_seconds=sum(row['download_seconds'] for row in server.resnet_download_records))
     if avg_proto.enabled(server.args) and svd.enabled(server.args):
         from utils.multi_rank_partition import manifest as rank_manifest
         values['svd_aggregation']=rank_manifest(server)
@@ -306,6 +316,8 @@ def save_multi_reports(server):
                       rank_aggregation=server.rank_aggregation_records)
     if fc1_rank.uses_shared_download(server.args):
         tables['fc1_download_spectrum'] = server.fc1_download_records
+    if resnet.enabled(server.args):
+        tables['resnet_downloads'] = server.resnet_download_records
     from utils import multi_group_head as multi_heads
     if multi_heads.enabled(server.args):tables['head_aggregation']=server.multi_head_records
     if svd.enabled(server.args):
@@ -380,6 +392,7 @@ def save_multi_reports(server):
             if avg_proto.enabled(server.args):hf.attrs['svd_spectral_json']=json.dumps(spectral.manifest(server))
             if five.enabled(server.args):hf.attrs['five_round_diagnostics_json']=json.dumps(five.manifest(server))
             if fc1_rank.uses_local_schedule(server.args):hf.attrs['fc1_rank_experiment_json']=json.dumps(fc1_rank.protocol(server.args))
+            if resnet.enabled(server.args):hf.attrs['resnet_rank_experiment_json']=json.dumps(resnet.protocol(server.args))
         if multi_heads.enabled(server.args):hf.attrs['multi_head_policy_json']=json.dumps(server.multi_head_policy)
         if requested(server.args):hf.attrs['online_kd_protocol_json']=json.dumps(kd_protocol(server.args))
         if post_proto.enabled(server.args):hf.attrs['last_epoch_prototype_protocol_json']=json.dumps(post_proto.protocol(server.args))

@@ -1,4 +1,4 @@
-"""Opt-in K1 CNN rank-position aggregation; no LoRA or server truncation.
+"""Opt-in K1 CNN/ResNet rank-position aggregation.
 
 Only post-local ORIGINAL factors are read. Diagnostic singular values are
 computed on private float64 CPU matrices and never feed aggregation/downloads.
@@ -65,25 +65,32 @@ def validate(args):
 
 
 def protocol(args):
+    from utils.multi_resnet_svd import enabled as resnet_enabled
+
+    resnet = resnet_enabled(args)
     return dict(method=getattr(args,'multi_svd_aggregation','full_avg'),
         factorized_layers=list(factorized_layers(args)),partition_boundaries='sorted distinct ACTUAL integer layer.rank values, independently per layer',
         factor_identity='original download-position U columns / V rows AFTER ordinary local training; never re-SVD or reorder',
         factor_weights='n_i / sum(n_j for rank_j >= partition_end); original TRAIN shard sample counts',
-        other_parameters='original all-client sample-weighted full-matrix Avg; includes conv1, fc3 and every bias ONCE',
+        other_parameters=('original all-client sample-weighted full-matrix Avg; each nonfactorized parameter and bias once'
+                          if resnet else 'original all-client sample-weighted full-matrix Avg; includes conv1, fc3 and every bias ONCE'),
         convolution_layout='A[out*k,in*k] -> reshape(out,k,in,k).permute(0,2,1,3), original Recover_COV',
-        server='complete current CNN; NO extra SVD or truncation of aggregation result; next download uses original SVD',
+        server='complete current ResNet-18; next download uses shared legacy SVD' if resnet
+               else 'complete current CNN; NO extra SVD or truncation of aggregation result; next download uses original SVD',
         equal_rank_fallback='reuse original Avg arithmetic/result for each uniform-rank layer (including one-client case)',
         spectrum_enabled=spectrum_enabled(args),spectrum_completed_rounds=getattr(args,'multi_rank_effective_spectrum_rounds',[]),
         spectrum_client_id=getattr(args,'multi_rank_spectrum_client_id',0),
         spectrum='actual matrix singular-value-squared energy split at minimum ACTUAL client layer rank; float64 private CPU copy',
         block_norm='factor-POSITION partition Frobenius norm, NOT spectral energy; partitions may be nonorthogonal',
-        reference='raFLoRA, arXiv:2602.13486v1, rank-partitioned contributor normalization only; CNN adaptation, not full LoRA reproduction')
+        reference=('raFLoRA, arXiv:2602.13486v1, rank-partitioned contributor normalization'
+                   if resnet else 'raFLoRA, arXiv:2602.13486v1, rank-partitioned contributor normalization only; CNN adaptation, not full LoRA reproduction'))
 
 
 def factors(layer):
     import torch
     from flcore.trainmodel.models import FactorizedConv,FactorizedLinear
-    if isinstance(layer,FactorizedConv):u,v=layer.conv_u,layer.conv_v
+    from flcore.trainmodel.SVD_resnet import FactorizedConv as ResNetFactorizedConv
+    if isinstance(layer,(FactorizedConv,ResNetFactorizedConv)):u,v=layer.conv_u,layer.conv_v
     elif isinstance(layer,FactorizedLinear):u,v=layer.weight_u,layer.weight_v
     else:raise ValueError('Need actual trained FactorizedConv/FactorizedLinear; never reconstruct factors from full uploads')
     rank=layer.rank
@@ -125,7 +132,8 @@ def partition_product(entries,samples):
 
 def matrix_to_weight(matrix,layer):
     from flcore.trainmodel.models import FactorizedConv
-    if isinstance(layer,FactorizedConv):
+    from flcore.trainmodel.SVD_resnet import FactorizedConv as ResNetFactorizedConv
+    if isinstance(layer,(FactorizedConv,ResNetFactorizedConv)):
         k=layer.kernel_size
         return matrix.reshape(layer.out_channels,k,layer.in_channels,k).permute(0,2,1,3)
     return matrix
@@ -134,7 +142,8 @@ def matrix_to_weight(matrix,layer):
 def actual_matrix(layer):
     import torch
     from flcore.trainmodel.models import FactorizedConv,FactorizedLinear
-    if isinstance(layer,(FactorizedConv,FactorizedLinear)):
+    from flcore.trainmodel.SVD_resnet import FactorizedConv as ResNetFactorizedConv
+    if isinstance(layer,(FactorizedConv,FactorizedLinear,ResNetFactorizedConv)):
         values=factors(layer);return values['U']@values['V']
     if isinstance(layer,torch.nn.Conv2d):
         if layer.kernel_size[0]!=layer.kernel_size[1]:raise ValueError('Need original square convolution layout')
@@ -164,6 +173,7 @@ def initialize(server):
 def aggregate(server):
     import torch
     from utils.group_projection import aggregate_group_updates
+    from utils.multi_resnet_svd import enabled as resnet_enabled
     if server.K!=1 or server.groups!=[list(range(server.num_clients))]:raise RuntimeError('Require one ALL-client group')
     order=[c.id for c in server.selected_clients]
     if sorted(order)!=list(range(server.num_clients)) or any(c.upload_round!=server.loop_round for c in server.clients):
@@ -178,9 +188,9 @@ def aggregate(server):
         legacy_weights={row['client_id']:row['aggregation_weight'] for row in rows}
         names={id(p):n for n,p in mother.named_parameters()};replaced=[]
         for name in factorized_layers(server.args):
-            target=getattr(mother,name);key=names.get(id(target.weight))
+            target=mother.get_submodule(name);key=names.get(id(target.weight))
             if key is None or key in replaced:raise ValueError('Missing/aliased decomposed server weight')
-            entries=[dict(client_id=cid,**factors(getattr(server.clients[cid].model_set[0],name))) for cid in order]
+            entries=[dict(client_id=cid,**factors(server.clients[cid].model_set[0].get_submodule(name))) for cid in order]
             uniform=len({p['rank'] for p in entries})==1
             if uniform:
                 # Avoid even a different split/matmul/add ordering on the exact legacy path.
@@ -190,7 +200,7 @@ def aggregate(server):
                     factor_position_block_frobenius_norm=float(result[key].double().norm()),partition_seconds=0.)]
             else:
                 product,block_rows=partition_product(entries,weights)
-                weight=matrix_to_weight(product,getattr(server.clients[order[0]].model_set[0],name)).to(result[key])
+                weight=matrix_to_weight(product,server.clients[order[0]].model_set[0].get_submodule(name)).to(result[key])
                 if weight.shape!=result[key].shape:raise ValueError('Original convolution recovery layout/schema mismatch')
                 result[key]=weight
             replaced.append(key)
@@ -204,7 +214,8 @@ def aggregate(server):
     server.uploaded_ids=order;server.rank_aggregation_records.append(dict(**timing,partitioned_weights=replaced))
     matrices.update(factor_weighting='rank-dependent contributor-normalized; not the scalar weights for nonfactorized parameters',
         reference_diagnostic_scope='legacy full-upload sample-average delta only; NOT the new partition aggregate',
-        scalar_weight_scope='conv1/fc3/bias and all other nonfactorized trainable parameters only')
+        scalar_weight_scope=('unpartitioned trainable parameters including stem, classifier and bias' if resnet_enabled(server.args)
+                             else 'conv1/fc3/bias and all other nonfactorized trainable parameters only'))
     server.aggregation_records.append(dict(**timing,**metrics,matrices=matrices))
     server.weight_records.extend(dict(**timing,weight_scope=matrices['scalar_weight_scope'],**row) for row in rows)
     server.last_aggregation=[dict(metrics=metrics,rows=rows,matrices=matrices)]
@@ -219,15 +230,15 @@ def observe(server,stage):
     model=server.global_model_set[0] if stage=='server_post_aggregation' else client.model_set[0]
     with torch.no_grad(),protected_rng([model]):
         for name in factorized_layers(server.args):
-            tick=time.perf_counter();matrix=actual_matrix(getattr(model,name)).detach().to(device='cpu',dtype=torch.float64).clone()
+            tick=time.perf_counter();matrix=actual_matrix(model.get_submodule(name)).detach().to(device='cpu',dtype=torch.float64).clone()
             if not torch.isfinite(matrix).all():raise FloatingPointError('Nonfinite actual matrix for spectral observation')
-            minimum=min(getattr(c.model_set[0],name).rank for c in server.clients)
+            tiers=sorted({c.model_set[0].get_submodule(name).rank for c in server.clients})
+            minimum=tiers[0]
             singular=torch.linalg.svdvals(matrix);energy=singular.square()
             if not torch.isfinite(energy).all():raise FloatingPointError('Nonfinite sampled spectrum')
             inside=float(energy[:minimum].sum());outside=float(energy[minimum:].sum())
             from utils.multi_svd_spectral import spectrum_boundary_fields,WINDOWS
-            tiers=sorted({getattr(c.model_set[0],name).rank for c in server.clients})
-            boundary=spectrum_boundary_fields(singular,tiers,WINDOWS[name])
+            boundary=spectrum_boundary_fields(singular,tiers,WINDOWS.get(name,8))
             server.rank_spectrum_records.append(dict(loop_round=server.loop_round,completed_train_count=server.loop_round+1,
                 stage=stage,client_id=None if stage=='server_post_aggregation' else cid,layer=name,
                 matrix_shape=list(matrix.shape),minimum_actual_client_rank=minimum,

@@ -200,6 +200,8 @@ def write_multi_manifest(server, path=None):
         deployment='Client_i_model_g(i).pt is the final ordinary post-local primary model; Server_model_k.pt is AFTER aggregation.',
         loading="m=common.models.create_full_model(args); m.load_state_dict(torch.load(file,map_location='cpu')['state_dict']); m.eval()",
         resume_supported=False, pre_observation_enabled=not server.args.multi_no_pre_eval)
+    if avg_proto.enabled(server.args):
+        values['loader']['train_shuffle_mode'] = avg_proto.train_shuffle_mode(server.args)
     if svd.enabled(server.args):
         factorized_layers = list(svd.factorized_layers(server.args))
         freeze_scheduled = getattr(server.args, 'multi_fc1_local_mode', 'full').endswith('_frozen')

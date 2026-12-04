@@ -3,6 +3,9 @@ import math
 
 
 def add_multi_group_arguments(parser):
+    from utils.single_avg_proto import TRAIN_SHUFFLE_MODES
+    parser.add_argument('--multi_train_shuffle_mode', choices=TRAIN_SHUFFLE_MODES, default='client_round',
+                        help='K1 Avg training shuffle: private client/round generator or legacy global Torch RNG')
     from utils.multi_clip_alignment import add_arguments as add_clip_arguments
     add_clip_arguments(parser)
     from utils.multi_group_head import add_options
@@ -48,6 +51,14 @@ def validate_multi_group(args):
     from utils import multi_resnet_svd as resnet
     if args.algorithm == 'FedMultiGroupProj' and resnet.enabled(args):
         args.multi_avg_proto_ablation = True
+    from utils.single_avg_proto import TRAIN_SHUFFLE_MODES, train_shuffle_mode
+    shuffle_mode = train_shuffle_mode(args)
+    if shuffle_mode not in TRAIN_SHUFFLE_MODES:
+        raise ValueError('Invalid multi_train_shuffle_mode')
+    if shuffle_mode == 'legacy_global' and (args.algorithm != 'FedMultiGroupProj'
+            or args.num_server_models != 1 or not getattr(args, 'multi_avg_proto_ablation', False)
+            or getattr(args, 'multi_last_epoch_protocol', False)):
+        raise ValueError('legacy_global requires the FedMultiGroupProj K1 multi_avg_proto_ablation path')
     from utils.multi_group_head import validate as validate_heads
     validate_heads(args)
     from utils.multi_group_svd import validate_svd, enabled
@@ -173,6 +184,7 @@ def validate_multi_group(args):
         if getattr(args,'multi_avg_proto_ablation',False):
             args.multi_requested_config.update({key:getattr(args,key,None) for key in
                 ('multi_avg_proto_ablation','multi_svd','multi_svd_init','multi_svd_init_rank_rate','is_regular','regular_lamda')})
+            args.multi_requested_config['multi_train_shuffle_mode'] = shuffle_mode
         if getattr(args,'cnn_hidden_width',2000)!=2000:args.multi_requested_config['cnn_hidden_width']=args.cnn_hidden_width
         if getattr(args, 'multi_clip_mse_lambda', 0.):
             args.multi_requested_config['multi_clip_mse_lambda'] = args.multi_clip_mse_lambda

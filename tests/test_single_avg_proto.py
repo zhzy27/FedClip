@@ -16,6 +16,7 @@ import torch
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT/'system'))
 from test_multi_group_svd import options as svd_options
 from test_control_population import assert_rng
+from common.data_loading import make_data_loader
 from common.experiment import rng_state,set_rng
 from utils import single_avg_proto as p
 from utils.multi_group_svd import initial_model,model_spec
@@ -36,6 +37,39 @@ class AvgProtoTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
         if torch.cuda.is_available():torch.cuda.get_rng_state_all()
+
+    def test_legacy_global_shuffles_each_epoch_like_simple_v(self):
+        args = options(multi_train_shuffle_mode='legacy_global')
+        client = clientMultiGroupProj.__new__(clientMultiGroupProj)
+        client.args, client.dataset, client.id, client.download_round, client.batch_size = args, 'Cifar100', 3, 2, 4
+        shard = [(torch.tensor(i), i % 2) for i in range(11)]
+
+        def trace(loader):
+            return [[x.tolist() for x, _ in loader] for _ in range(5)]
+
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(37)
+            initial = torch.get_rng_state()
+            expected = trace(torch.utils.data.DataLoader(shard, 4, drop_last=False, shuffle=True))
+            expected_rng = torch.get_rng_state()
+            torch.set_rng_state(initial)
+            with patch('flcore.clients.clientMultiGroupProj.read_client_data', return_value=shard), \
+                 patch('flcore.clients.clientMultiGroupProj.make_data_loader', wraps=make_data_loader) as factory:
+                actual = trace(client.load_train_data())
+                self.assertNotIn('generator', factory.call_args.kwargs)
+            self.assertEqual(actual, expected)
+            self.assertTrue(torch.equal(torch.get_rng_state(), expected_rng))
+            self.assertEqual([len(epoch[-1]) for epoch in actual], [3]*5)
+            self.assertEqual(len({tuple(x for batch in epoch for x in batch) for epoch in actual}), 5)
+        self.assertIsNone(p.train_loader_seed(args, 3, 2))
+
+    def test_client_round_remains_default_and_scope_is_checked(self):
+        defaults = options()
+        explicit = options(multi_train_shuffle_mode='client_round')
+        self.assertEqual(p.train_loader_seed(defaults, 3, 2), p.loader_seed(explicit, 3, 2))
+        self.assertEqual(p.train_loader_seed(explicit, 3, 2), p.loader_seed(explicit, 3, 2))
+        with self.assertRaisesRegex(ValueError, 'requires the FedMultiGroupProj K1'):
+            options(num_server_models=2, multi_train_shuffle_mode='legacy_global')
 
     def test_equal_client_means_not_sample_weighted_zero_mean_valid_and_missing(self):
         a=dict(client_id=0,source_completed_train_count=1,sums=torch.tensor([[2.,0.],[0.,0.],[0.,0.]],dtype=torch.float64),counts=torch.tensor([1,3,0]))

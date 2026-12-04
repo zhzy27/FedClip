@@ -154,6 +154,7 @@ class MultiResNetSVDTests(unittest.TestCase):
         self.assertEqual(get('--multi_svd_aggregation'), ['full_avg', 'full_avg', 'rank_partition', 'rank_partition'])
         self.assertEqual(get('--multi_clip_mse_lambda'), ['0.0', '1.0', '1.0', '1.0'])
         self.assertEqual(get('--multi_resnet_local_mode'), ['full', 'full', 'full', 'staged_weighted_frozen'])
+        self.assertEqual(get('--multi_train_shuffle_mode'), ['legacy_global']*4)
         for flag, value in (('-gr', '99'), ('-eg', '1'), ('-nc', '20'), ('--data-expected-alpha', '0.3'),
                             ('--multi_svd_init', 'dense'), ('--use_asymmetric_lr', '0'), ('--local_grad_clip', '10')):
             self.assertEqual(get(flag), [value]*4)

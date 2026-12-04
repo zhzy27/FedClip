@@ -9,6 +9,10 @@ from pathlib import Path
 import time
 
 
+TRAIN_SHUFFLE_MODES = ('client_round', 'legacy_global')
+LEGACY_SAMPLE_ORDER = 'global Torch RNG; one training DataLoader per client/round, reshuffled at each epoch'
+
+
 def enabled(args):return bool(getattr(args,'multi_avg_proto_ablation',False))
 
 
@@ -91,7 +95,8 @@ def protocol(args):
         diagnostics=bool(args.multi_proto_diagnostics),
         loss_mean_unit='actual SGD sample-visit weighted training objectives; MSE batch reduction uses valid samples and feature dimensions',
         gradient_mean_unit='one pre-clip total L2 norm / clipping coefficient per SGD step; trigger fraction per step',
-        sample_order='private SHA256(single-avg-proto-v1:seed:loop:client_id) Torch Generator; identical across all eight configurations',
+        sample_order=LEGACY_SAMPLE_ORDER if train_shuffle_mode(args) == 'legacy_global'
+                     else 'private SHA256(single-avg-proto-v1:seed:loop:client_id) Torch Generator; identical across all eight configurations',
         initialization='independent mother option multi_svd_init, shared by full/SVD; only initial recovery for full training',
         classification='shared ResNet linear head' if resnet_enabled(args) else 'original fc3; prototypes never used at inference',
         interpretation='parameter aggregation PLUS class prototypes; mechanism ablation, not full FedProto; dense and low-rank capacities differ')
@@ -100,6 +105,16 @@ def protocol(args):
 def loader_seed(args,cid,loop,column=0):
     key=(f'single-avg-proto-v1:{args.seed}:{loop}:{cid}'+(f':column:{column}' if column else '')).encode()
     return int.from_bytes(hashlib.sha256(key).digest()[:8],'little')%(2**63)
+
+
+def train_shuffle_mode(args):
+    return getattr(args, 'multi_train_shuffle_mode', 'client_round')
+
+
+def train_loader_seed(args, cid, loop, column=0):
+    if train_shuffle_mode(args) == 'legacy_global':
+        return None
+    return loader_seed(args, cid, loop, column)
 
 
 class LastEpochStats:
@@ -372,6 +387,8 @@ def train(client,column=0,*,multicolumn=False):
     if not visits:raise ValueError('Nonempty local data required')
     if str(client.device).startswith('cuda'):torch.cuda.synchronize(client.device)
     train_seconds=time.perf_counter()-started-epoch_observation_seconds
+    logged_seed = (loader_seed(args,client.id,client.download_round,column) if multicolumn
+                   else train_loader_seed(args,client.id,client.download_round,column))
     row=dict(client_id=client.id,model_id=column,local_epochs=client.local_epochs,train_batches=steps,
         processed_train_samples=visits,ce_loss=ce_sum/visits,regularization_loss=f_sum/visits,proximal_loss=0.,
         train_seconds=train_seconds,raw_mse=mse_sum/visits,weighted_mse=weighted_sum/visits,total_loss=total_sum/visits,
@@ -386,8 +403,10 @@ def train(client,column=0,*,multicolumn=False):
         effective_proto_lambda=args.multi_proto_lambda if can_use else 0.,proto_valid_sample_visits=valid_visits,
         used_proto_source_completed_train_count=receipt['source_completed_train_count'] if can_use else None,
         trainable_parameter_count=sum(p.numel() for p in params),
-        train_loader_seed=loader_seed(args,client.id,client.download_round,column),
+        train_loader_seed=logged_seed,
         prototype_collected_samples=int(collector.counts.sum()) if collector is not None else 0)
+    if not multicolumn:
+        row['train_shuffle_mode'] = train_shuffle_mode(args)
     if clip_lambda:
         row.update(raw_clip_mse=clip_sum/visits, weighted_clip_mse=weighted_clip_sum/visits,
                    clip_mse_lambda=clip_lambda)
@@ -489,7 +508,8 @@ def extended_protocol(args):
         loss='CE + configured original F + lambda*MSE over ENTIRE batch x feature dimensions; missing targets have zero error/gradient',
         is_regular=args.is_regular,regular_lamda=args.regular_lamda,local_grad_clip=args.local_grad_clip,
         collection_batch_size=args.multi_proto_batch_size if before else None,diagnostics=bool(args.multi_proto_diagnostics),
-        sample_order='UNCHANGED single-avg-proto-v1 private seed/client/round training loader; separate collection generator',
+        sample_order=LEGACY_SAMPLE_ORDER + '; separate collection generator' if train_shuffle_mode(args) == 'legacy_global'
+                     else 'UNCHANGED single-avg-proto-v1 private seed/client/round training loader; separate collection generator',
         classification='original fc3; prototypes are training-only',
         feature_alignment='actual client SVD encoders; heterogeneous coordinates only approximately aligned, not a single shared encoder')
 

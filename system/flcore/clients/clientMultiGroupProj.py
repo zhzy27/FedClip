@@ -29,8 +29,10 @@ class clientMultiGroupProj(Client):
         data = read_client_data(self.dataset, self.id, self.args, is_train=True, few_shot=0)
         kwargs={}
         if getattr(self.args,'multi_avg_proto_ablation',False):
-            from utils.single_avg_proto import loader_seed
-            kwargs['generator']=torch.Generator().manual_seed(loader_seed(self.args,self.id,self.download_round))
+            from utils.single_avg_proto import train_loader_seed
+            seed = train_loader_seed(self.args, self.id, self.download_round)
+            if seed is not None:
+                kwargs['generator'] = torch.Generator().manual_seed(seed)
         elif getattr(self.args,'multi_last_epoch_protocol',False):
             from utils.single_avg_proto import loader_seed
             if model_column is None:raise ValueError('Last-epoch protocol requires an explicit model column for the training loader')

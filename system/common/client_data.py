@@ -43,11 +43,14 @@ def read_image_client(args, client_id, train=True):
     return decode_image_data(read_shard(client_file(args, client_id, train)), list_mode=mode)
 
 
-def audit_image_clients(args):
+def audit_image_clients(args, image_spec=None):
     directory = data_directory(args)
     path = directory / 'config.json'
     config = json.loads(path.read_text(encoding='utf-8'))
-    comparison = getattr(args, 'cnn512_control', False)
+    comparison = image_spec is not None or getattr(args, 'cnn512_control', False)
+    image_shape = image_spec.image_shape if image_spec is not None else (3, 32, 32)
+    if image_spec is not None and args.num_classes != image_spec.num_classes:
+        raise ValueError(f'{args.dataset} requires -ncl {image_spec.num_classes}')
     if comparison:
         if 'num_clients' not in config or config.get('partition') not in ('pat', 'dir'):
             raise ValueError('Comparison needs config.json num_clients and supported partition metadata; no directory-name inference')
@@ -69,8 +72,8 @@ def audit_image_clients(args):
             if not data:
                 raise ValueError(f'Empty shard: {selected}')
             x, y = torch.stack([p[0] for p in data]), torch.stack([p[1] for p in data])
-            if x.shape[1:] != (3, 32, 32) or x.dtype != torch.float32 or y.dtype != torch.int64:
-                raise ValueError(f'Invalid CNN image/label shape/dtype: {selected}')
+            if x.shape[1:] != image_shape or x.dtype != torch.float32 or y.dtype != torch.int64 or y.ndim != 1:
+                raise ValueError(f'Invalid image/label shape or dtype: {selected}; expected images with shape {image_shape}')
             if not torch.isfinite(x).all() or y.min() < 0 or y.max() >= args.num_classes:
                 raise ValueError(f'Invalid images/labels: {selected}')
             labels, counts = y.unique(return_counts=True)
@@ -82,6 +85,8 @@ def audit_image_clients(args):
     formats, mode = image_policy(args)
     result = dict(directory=str(directory), config_path=str(path), config_sha256=sha256(path), config=config,
                 actual_alpha=config.get('alpha'), format_policy=formats, image_list_mode=mode, files=records)
+    if image_spec is not None:
+        result['image_shape'] = list(image_shape)
     if comparison:
         result['partition_verification'] = verify_partition(args, config, records)
     return result

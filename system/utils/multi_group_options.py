@@ -61,7 +61,7 @@ def validate_multi_group(args):
         raise ValueError('legacy_global requires the FedMultiGroupProj K1 multi_avg_proto_ablation path')
     from utils.multi_group_head import validate as validate_heads
     validate_heads(args)
-    from utils.multi_group_svd import validate_svd, enabled
+    from utils.multi_group_svd import validate_svd, enabled, k1_cnn_image_spec
     from utils.multi_group_kd_options import validate_kd
     from utils.multi_group_proto_options import validate_proto
     validate_proto(args)
@@ -116,7 +116,11 @@ def validate_multi_group(args):
         raise ValueError('Publish or reuse a group file, not both in one run')
     expected_model = args.model_family if resnet.enabled(args) else (
         'Decom_CNN-5-512' if enabled(args) or getattr(args,'multi_avg_proto_ablation',False) else 'CNN-512')
-    if args.model_family != expected_model or args.dataset != 'Cifar100' or args.num_classes != 100:
+    image_spec = k1_cnn_image_spec(args)
+    if image_spec is not None:
+        if args.num_classes != image_spec.num_classes:
+            raise ValueError(f'{args.dataset} requires -ncl {image_spec.num_classes}')
+    elif args.model_family != expected_model or args.dataset != 'Cifar100' or args.num_classes != 100:
         raise ValueError(f'FedMultiGroupProj requires {expected_model} and RGB32 CIFAR-100/100 classes for this configuration')
     for key in ('num_clients', 'num_server_models', 'batch_size', 'local_epochs', 'eval_gap',
                 'control_test_batch_size', 'multi_cluster_restarts', 'multi_cluster_iterations'):
@@ -217,11 +221,15 @@ def validate_multi_group(args):
 def multi_preview(args):
     from common.client_data import audit_image_clients
     from common.experiment import environment
+    from utils.multi_clip_alignment import cache_for_dataset
     from utils.multi_group_protocol import grouping_protocol
+    from utils.multi_group_svd import k1_cnn_image_spec
+    data = audit_image_clients(args, k1_cnn_image_spec(args))
+    anchors = cache_for_dataset(args, data)[1] if getattr(args, 'multi_clip_mse_lambda', 0.) else None
     return dict(training_started=False, algorithm=args.algorithm, requested=args.multi_requested_config,
                 grouping_protocol=grouping_protocol(args), planned_warmup_rounds=args.multi_warmup_rounds,
                 planned_grouped_rounds=args.global_rounds+1-args.multi_warmup_rounds,
-                effective=vars(args), data=audit_image_clients(args), environment=environment(),
+                effective=vars(args), data=data, clip_alignment=anchors, environment=environment(),
                 data_epochs_per_client=args.num_server_models*args.local_epochs,
                 planned_train_count=args.global_rounds+1, actual_train_count=0,
                 evaluation_loop_rounds=[r for r in range(args.global_rounds+1) if r % args.eval_gap == 0 or r == args.global_rounds])

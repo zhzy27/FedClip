@@ -39,7 +39,7 @@ class FedMultiGroupProj(Server):
         validate_spectral(args)
         super().__init__(args, times)
         self.K = args.num_server_models
-        self.data_manifest = audit_image_clients(args)
+        self.data_manifest = audit_image_clients(args, svd.k1_cnn_image_spec(args))
         self.args.control_effective_config['actual_data_alpha'] = self.data_manifest['actual_alpha']
         write_json(Path(self.report_dir())/'data_manifest.json', self.data_manifest)
         (Path(self.report_dir())/'data_config.json').write_bytes(Path(self.data_manifest['config_path']).read_bytes())

@@ -2,6 +2,7 @@
 import copy
 import math
 from pathlib import Path
+from common.image_specs import IMAGE_SPECS
 from utils import multi_resnet_svd as resnet
 
 DEFAULT_RATIOS = (.9, .37, .35, .25, .15)
@@ -22,6 +23,17 @@ def factorized_layers(args):
 
 def enabled(args):
     return bool(getattr(args, 'multi_svd', False))
+
+
+def k1_cnn_image_spec(args):
+    if (getattr(args, 'algorithm', None) == 'FedMultiGroupProj' and enabled(args)
+            and getattr(args, 'num_server_models', None) == 1
+            and getattr(args, 'model_family', None) == 'Decom_CNN-5-512'):
+        try:
+            return IMAGE_SPECS[args.dataset]
+        except KeyError as error:
+            raise ValueError('K1 low-rank CNN supports Cifar100, Cifar10 and TinyImagenet') from error
+    return None
 
 
 def hyper_model(args):
@@ -147,11 +159,13 @@ def model_spec(args, ratio=1., model=None):
     if resnet.enabled(args):
         return resnet.model_spec(args, ratio)
     if hyper_model(args):
+        image_spec = k1_cnn_image_spec(args)
+        input_size = image_spec.input_size if image_spec is not None else 32
         width=model.fc1.out_features if model is not None else getattr(args,'cnn_hidden_width',2000)
         layers = getattr(model, 'factorized_layers', DEFAULT_FACTORIZED_LAYERS) if model is not None else factorized_layers(args)
         return dict(model_class='flcore.trainmodel.models.Hyper_CNN_512',
             model_kwargs=dict(in_features=3, num_classes=args.num_classes,
-                n_kernels=model.conv1.out_channels if model is not None else 16, ratio_LR=ratio, input_size=32,
+                n_kernels=model.conv1.out_channels if model is not None else 16, ratio_LR=ratio, input_size=input_size,
                 **(dict(hidden_width=width) if width!=2000 else {}),
                 **(dict(factorized_layers=list(layers)) if layers!=DEFAULT_FACTORIZED_LAYERS else {})))
     return dict(model_class='common.models.CNN_512',

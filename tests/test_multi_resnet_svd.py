@@ -1,13 +1,14 @@
 import copy
 from pathlib import Path
 import shlex
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import torch
 
-from flcore.trainmodel.SVD_resnet import Decom_COV, FactorizedConv, Recover_COV
+from flcore.trainmodel.SVD_resnet import Decom_COV, FactorizedConv, Recover_COV, LOW_RANK_ResNet_CIFAR_512
 from test_resnet_clip_alignment import make_args as legacy_args, make_client as legacy_client
 from test_single_avg_proto import options
 from utils import multi_group_svd as svd, multi_rank_partition as partition, multi_resnet_svd as resnet
@@ -42,6 +43,51 @@ class MultiResNetSVDTests(unittest.TestCase):
         self.assertEqual(overridden.multi_svd_effective_ratios, [.36, .18])
         with self.assertRaisesRegex(ValueError, 'prototypes disabled'):
             args_for_resnet(multi_proto_mode='global_last_epoch', multi_proto_lambda=1.)
+
+    def test_resnet8_six_layers_projected_features_and_checkpoint_roundtrip(self):
+        layers = tuple(f'base.layer_{i}.{conv}' for i in range(3) for conv in ('conv1', 'conv2'))
+        args = args_for_resnet(model_family=resnet.RESNET8_FAMILY, multi_resnet_local_mode='staged_weighted_frozen',
+                               multi_resnet_schedule_layers=','.join(reversed(layers)))
+        self.assertEqual(svd.factorized_layers(args), layers)
+        self.assertEqual(resnet.scheduled_layers(args), layers)
+        with self.assertRaisesRegex(ValueError, 'unique residual convolution paths'):
+            args_for_resnet(model_family=resnet.RESNET8_FAMILY, multi_resnet_local_mode='staged_weighted_frozen',
+                            multi_resnet_schedule_layers='base.layer_7.conv1')
+        mother = svd.initial_model(args)
+        self.assertIsInstance(mother, LOW_RANK_ResNet_CIFAR_512)
+        self.assertEqual([block.conv2.out_channels for block in mother.base.layers], [64, 128, 256])
+        self.assertEqual(mother.base.projection[0].in_features, 256)
+        self.assertEqual(mother.base.projection[0].out_features, 512)
+        self.assertTrue(all(isinstance(mother.get_submodule(name), torch.nn.Conv2d) for name in layers))
+        full = dict(mother.named_parameters())
+        download = resnet.Download(layers)
+        with torch.no_grad(), tempfile.TemporaryDirectory() as temp:
+            for rate in (1., *resnet.DEFAULT_RATES):
+                with self.subTest(rate=rate):
+                    model = copy.deepcopy(mother)
+                    download.decompose(model, rate)
+                    factors = tuple(name for name, layer in model.named_modules() if isinstance(layer, FactorizedConv))
+                    self.assertEqual(factors, layers if rate < 1 else ())
+                    self.assertEqual(tuple(svd.model_capacity(model, full)['layers']), layers)
+                    self.assertEqual(model.head.out_features, 100)
+                    self.assertIsInstance(model.base.projection[0], torch.nn.Linear)
+                    self.assertIsInstance(model.base.layer_2.downsample[0], torch.nn.Conv2d)
+                    spec = svd.model_spec(args, rate, model)
+                    path = Path(temp) / 'checkpoint.pt'
+                    torch.save(dict(spec, state_dict=model.state_dict()), path)
+                    restored, _ = svd.load_checkpoint(path)
+                    self.assertIsInstance(restored, LOW_RANK_ResNet_CIFAR_512)
+                    self.assertEqual(restored.ratio_LR, rate)
+                    self.assertTrue(all(torch.equal(value, restored.state_dict()[key])
+                                        for key, value in model.state_dict().items()))
+            x = torch.randn(2, 3, 32, 32)
+            with Features(restored, 'base_output') as capture:
+                logits = restored(x)
+                features = capture.get()
+            self.assertEqual(features.shape, (2, 512))
+            self.assertTrue(torch.equal(logits, restored.head(features)))
+            self.assertTrue(torch.equal(features, restored.base(x)))
+        self.assertEqual(list(download.triplets), list(layers))
 
     def test_shared_svd_matches_legacy_slices_and_conv_recovery(self):
         download = resnet.Download()
@@ -160,3 +206,19 @@ class MultiResNetSVDTests(unittest.TestCase):
             self.assertEqual(get(flag), [value]*4)
         for flag in ('-sfn', '--run_log_dir', '--h5_result_root', '--final-model-root'):
             self.assertEqual(len(set(get(flag))), 4)
+
+    def test_resnet8_five_round_commands(self):
+        path = Path(__file__).resolve().parents[1] / 'system/resnet8_rank_commands.sh'
+        commands = [shlex.split(line.strip()[1:-1]) for line in path.read_text().splitlines() if line.lstrip().startswith('"')]
+        self.assertEqual(len(commands), 2)
+        def values(flag):
+            return [command[command.index(flag)+1] for command in commands]
+        self.assertEqual(values('--multi_svd_aggregation'), ['full_avg', 'rank_partition'])
+        for flag, value in (('-m', resnet.RESNET8_FAMILY), ('-gr', '4'), ('-eg', '1'),
+                            ('--data-subdir', 'dir_0.3'), ('--data-expected-alpha', '0.3'), ('-nc', '20'),
+                            ('--multi_svd_init', 'dense'), ('--multi_train_shuffle_mode', 'legacy_global'),
+                            ('--multi_clip_mse_lambda', '1.0'), ('--multi_resnet_local_mode', 'full'),
+                            ('--use_asymmetric_lr', '0')):
+            self.assertEqual(values(flag), [value]*2)
+        for flag in ('-sfn', '--run_log_dir', '--h5_result_root', '--final-model-root'):
+            self.assertEqual(len(set(values(flag))), 2)

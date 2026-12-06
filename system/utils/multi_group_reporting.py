@@ -82,11 +82,15 @@ def record_evaluation(server, before, after):
                 continue
             rows = [selected[cid] for cid in ids]
             pre_rows = [selected_pre[cid] for cid in ids] if pre else None
+            layer_metadata = {}
+            if resnet.enabled(server.args):
+                layer_metadata = dict(layer_ranks=resnet.actual_layer_ranks(server.clients[ids[0]]),
+                                      server_aggregation=server.args.multi_svd_aggregation)
             server.capacity_records.append(dict(loop_round=loop, completed_train_count=loop+1,
                 capacity_level=level, rank_rate=ratio, member_ids=ids, unit='fraction', weighted_by='test_samples',
                 correct=sum(r['correct'] for r in rows), test_samples=sum(r['test_samples'] for r in rows),
                 post_local_accuracy=_weighted(rows), pre_local_accuracy=_weighted(pre_rows) if pre else None,
-                same_round_finetune_gain=_weighted(rows)-_weighted(pre_rows) if pre else None))
+                same_round_finetune_gain=_weighted(rows)-_weighted(pre_rows) if pre else None, **layer_metadata))
     print(f'Primary all {n} clients, fixed membership, test-sample weighted POST={100*point["post_local_accuracy"]:.6f}% '
           f'PRE={None if pre is None else 100*point["pre_local_accuracy"]}; gain={point["same_round_finetune_gain"]} (fraction)')
 

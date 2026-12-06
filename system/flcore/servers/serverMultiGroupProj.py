@@ -209,7 +209,7 @@ class FedMultiGroupProj(Server):
             print(f'\n{"="*76}\nFedMultiGroupProj phase={phase}, loop_round={loop}, completed_train_count={loop+1}; N={self.num_clients} x K={self.K}\n{"="*76}')
             self.selected_clients = self.select_clients()
             fc1_download = fc1_rank.Download(self) if fc1_rank.uses_shared_download(self.args) else None
-            resnet_download = resnet.Download() if resnet.enabled(self.args) else None
+            resnet_download = resnet.Download(resnet.factorized_layers(self.args)) if resnet.enabled(self.args) else None
             download_started = time.perf_counter()
             for client in self.clients:
                 if heads.enabled(self.args):heads.bind_roles(client,self)

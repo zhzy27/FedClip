@@ -65,7 +65,7 @@ def _read_cache(path):
 
 def initialize(server, model):
     from utils.multi_group_svd import classifier
-    from utils.multi_resnet_svd import enabled as resnet_enabled
+    from utils import multi_resnet_svd as resnet
 
     args = server.args
     validate(args)
@@ -81,6 +81,6 @@ def initialize(server, model):
     for client in server.clients:
         client.clip_text_anchors = anchors
     server.clip_alignment = dict(receipt, coefficient=coefficient)
-    if resnet_enabled(args):
-        server.clip_alignment['feature_position'] = 'pooled S4 model.base output (model.head input)'
+    if resnet.enabled(args):
+        server.clip_alignment['feature_position'] = resnet.feature_position(args)
     print(f'[CLIPTextAlignment] lambda={coefficient} cache={path} sha256={receipt["cache_sha256"]}')

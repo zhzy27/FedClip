@@ -114,7 +114,7 @@ def validate_multi_group(args):
         raise ValueError('Nondefault polling interval requires waiting to be enabled')
     if args.multi_group_publish and args.multi_group_file:
         raise ValueError('Publish or reuse a group file, not both in one run')
-    expected_model = resnet.FAMILY if resnet.enabled(args) else (
+    expected_model = args.model_family if resnet.enabled(args) else (
         'Decom_CNN-5-512' if enabled(args) or getattr(args,'multi_avg_proto_ablation',False) else 'CNN-512')
     if args.model_family != expected_model or args.dataset != 'Cifar100' or args.num_classes != 100:
         raise ValueError(f'FedMultiGroupProj requires {expected_model} and RGB32 CIFAR-100/100 classes for this configuration')

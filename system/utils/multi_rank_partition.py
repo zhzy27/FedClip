@@ -75,7 +75,7 @@ def protocol(args):
         other_parameters=('original all-client sample-weighted full-matrix Avg; each nonfactorized parameter and bias once'
                           if resnet else 'original all-client sample-weighted full-matrix Avg; includes conv1, fc3 and every bias ONCE'),
         convolution_layout='A[out*k,in*k] -> reshape(out,k,in,k).permute(0,2,1,3), original Recover_COV',
-        server='complete current ResNet-18; next download uses shared legacy SVD' if resnet
+        server=f'complete {args.model_family}; next download uses shared legacy SVD' if resnet
                else 'complete current CNN; NO extra SVD or truncation of aggregation result; next download uses original SVD',
         equal_rank_fallback='reuse original Avg arithmetic/result for each uniform-rank layer (including one-client case)',
         spectrum_enabled=spectrum_enabled(args),spectrum_completed_rounds=getattr(args,'multi_rank_effective_spectrum_rounds',[]),
@@ -206,7 +206,7 @@ def aggregate(server):
             replaced.append(key)
             server.rank_partition_records.extend(dict(loop_round=server.loop_round,completed_train_count=server.loop_round+1,
                 layer=name,canonical_weight_name=key,actual_client_ranks={str(p['client_id']):p['rank'] for p in entries},
-                uniform_rank_legacy_fallback=uniform,**row) for row in block_rows)
+                server_aggregation='rank_partition',uniform_rank_legacy_fallback=uniform,**row) for row in block_rows)
         for name,p in mother.named_parameters():p.copy_(result[name])
     if str(server.device).startswith('cuda'):torch.cuda.synchronize(server.device)
     elapsed=time.perf_counter()-start;timing=dict(loop_round=server.loop_round,completed_train_count=server.loop_round+1,model_id=0,

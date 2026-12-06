@@ -10,7 +10,7 @@ DEFAULT_FACTORIZED_LAYERS = ('conv2', 'fc1', 'fc2')
 
 def factorized_layers(args):
     if resnet.enabled(args):
-        return resnet.LAYERS
+        return resnet.factorized_layers(args)
     value = getattr(args, 'multi_svd_factorized_layers', None)
     if value is None:
         return DEFAULT_FACTORIZED_LAYERS
@@ -42,7 +42,7 @@ def add_svd_arguments(parser):
     add_tail_scale_options(parser)
     from utils.multi_rank_partition import add_options
     add_options(parser)
-    parser.add_argument('--multi_svd', action='store_true', help='Heterogeneous CNN or ResNet-18 SVD capacities')
+    parser.add_argument('--multi_svd', action='store_true', help='Heterogeneous CNN or ResNet SVD capacities')
     parser.add_argument('--multi_svd_ratios', default=None, help='Comma-separated rank rates in (0,1]; defaults depend on the model family')
     parser.add_argument('--multi_svd_assignment', default=None, help='N capacity-level indices; default client_id modulo number of levels')
     parser.add_argument('--multi_svd_diagnostics', type=int, choices=[0, 1], default=1,
@@ -79,8 +79,8 @@ def validate_svd(args):
                 or getattr(args, 'multi_svd_init_rank_rate', .15) != .15):
             raise ValueError('SVD capacity/diagnostic options require --multi_svd')
         return
-    if args.algorithm != 'FedMultiGroupProj' or args.model_family not in ('Decom_CNN-5-512', resnet.FAMILY):
-        raise ValueError('--multi_svd requires FedMultiGroupProj with Decom_CNN-5-512 or Decom_resnet18_5')
+    if args.algorithm != 'FedMultiGroupProj' or (args.model_family != 'Decom_CNN-5-512' and not resnet.enabled(args)):
+        raise ValueError('--multi_svd requires FedMultiGroupProj with Decom_CNN-5-512, Decom_resnet18_5 or Decom_resnet8_5')
     if not hasattr(args, 'multi_svd_diagnostics'):
         args.multi_svd_diagnostics = 1
     if args.multi_svd_diagnostics not in (0, 1):
@@ -129,7 +129,7 @@ def capacity_protocol(args):
         global_delta_scope='recovered_post_local_minus_full_download_server_including_SVD_truncation')
     if getattr(args,'cnn_hidden_width',2000)!=2000:value['model_hidden_width']=args.cnn_hidden_width
     if resnet.enabled(args):
-        value.update(model_family=resnet.FAMILY, grouping_parameter_scope='recovered_full_named_parameters_including_head')
+        value.update(model_family=args.model_family, grouping_parameter_scope='recovered_full_named_parameters_including_head')
     return value
 
 
@@ -167,7 +167,8 @@ def initial_model(args):
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(args.seed)
         if resnet.enabled(args):
-            return resnet.create_model(**model_spec(args)['model_kwargs'])
+            spec = model_spec(args)
+            return resnet.create_model(spec['model_class'], **spec['model_kwargs'])
         if getattr(args, 'multi_svd_init', 'dense') == 'dense':
             return Hyper_CNN_512(**model_spec(args)['model_kwargs'])
         model = Hyper_CNN_512(**model_spec(args, args.multi_svd_init_rank_rate)['model_kwargs'])
@@ -210,7 +211,7 @@ def distance_squared(left, right):
 
 
 def model_capacity(model, full):
-    layers = DEFAULT_FACTORIZED_LAYERS if hasattr(model, 'fc3') else resnet.LAYERS
+    layers = DEFAULT_FACTORIZED_LAYERS if hasattr(model, 'fc3') else resnet.layers_for_model(model)
     ranks = {}
     for name in layers:
         layer = model.get_submodule(name)
@@ -276,11 +277,14 @@ def load_checkpoint(path, device='cpu'):
     state = rng_state()
     try:
         payload = torch.load(path, map_location=device, weights_only=False)
-        constructors = {'flcore.trainmodel.models.Hyper_CNN_512': Hyper_CNN_512, resnet.MODEL_CLASS: resnet.create_model}
-        factory = constructors.get(payload['model_class'])
-        if factory is None:
+        model_class = payload['model_class']
+        if model_class == 'flcore.trainmodel.models.Hyper_CNN_512':
+            model = Hyper_CNN_512(**payload['model_kwargs'])
+        elif model_class in resnet.MODEL_CLASSES:
+            model = resnet.create_model(model_class, **payload['model_kwargs'])
+        else:
             raise ValueError('Not a supported heterogeneous multi-group checkpoint')
-        model = factory(**payload['model_kwargs']).to(device)
+        model = model.to(device)
         model.load_state_dict(payload['state_dict'], strict=True)
         return model.eval(), payload
     finally:

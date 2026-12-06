@@ -1,5 +1,6 @@
 """Model geometry, dataset audits and cache provenance for the K1 CNN."""
 from pathlib import Path
+import pickle
 import shlex
 from types import SimpleNamespace
 import tempfile
@@ -109,6 +110,51 @@ class K1CNNImageDatasetsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, r'\[10, 512\]'):
                 clip_alignment.cache_for_dataset(args, data)
 
+    def test_cifar10_cache_without_metadata_is_not_assumed_to_be_standard(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            raw = directory/'rawdata/cifar-10-batches-py'
+            raw.mkdir(parents=True)
+            mapping = clip_alignment.CIFAR10_CLASS_TO_IDX
+            (raw/'batches.meta').write_bytes(pickle.dumps(dict(label_names=list(mapping))))
+            cache = directory/'custom.pt'
+            torch.save(dict(text_features=torch.ones(10,512)), cache)
+            args = cnn_args('Cifar10', multi_clip_text_cache=str(cache))
+            data = dict(config={}, config_path=directory/'config.json', directory=directory)
+            with self.assertRaisesRegex(ValueError, 'requires dataset and complete class_to_idx'):
+                clip_alignment.cache_for_dataset(args, data)
+            mapping, source = clip_alignment._partition_mapping(args, data)
+            self.assertEqual(mapping, clip_alignment.CIFAR10_CLASS_TO_IDX)
+            self.assertIn('batches.meta label_names', source)
+
+    def test_npz_only_tinyimagenet_requires_independent_mapping(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)/'pat_40'
+            directory.mkdir()
+            mapping = {f'n{i:08d}': i for i in range(200)}
+            cache = directory.parent/'anchors.pt'
+            torch.save(dict(dataset='TinyImagenet', class_to_idx=mapping, text_features=torch.ones(200,512)), cache)
+            args = cnn_args('TinyImagenet', multi_clip_text_cache=str(cache))
+            data = dict(config={}, config_path=directory/'config.json', directory=directory)
+            with self.assertRaisesRegex(ValueError, 'No independent partition label mapping for TinyImagenet'):
+                clip_alignment.cache_for_dataset(args, data)
+            path = directory.parent/'shared.mapping.json'
+            write_json(path, dict(dataset='TinyImagenet', class_to_idx=mapping,
+                                  mapping_sha256=clip_alignment.mapping_sha256(mapping)))
+            args.multi_clip_class_mapping = str(path)
+            _, receipt = clip_alignment.cache_for_dataset(args, data)
+            self.assertIn('--multi_clip_class_mapping', receipt['partition_mapping_source'])
+            self.assertEqual(receipt['partition_mapping_sha256'], receipt['mapping_sha256'])
+            self.assertTrue(receipt['label_mapping_verified'])
+            self.assertFalse(receipt['historical_compatibility'])
+            args.multi_clip_class_mapping = None
+            data['config']['class_mapping_file'] = '../shared.mapping.json'
+            _, receipt = clip_alignment.cache_for_dataset(args, data)
+            self.assertIn('config.json class_mapping_file', receipt['partition_mapping_source'])
+            data['config']['class_to_idx'] = {key: (idx+1)%200 for key,idx in mapping.items()}
+            with self.assertRaisesRegex(ValueError, 'Conflicting partition label mappings'):
+                clip_alignment.cache_for_dataset(args, data)
+
     def test_command_arrays_pair_training_settings(self):
         root = Path(__file__).resolve().parents[1] / 'system'
         for dataset, spec in IMAGE_SPECS.items():
@@ -127,3 +173,13 @@ class K1CNNImageDatasetsTests(unittest.TestCase):
             for flag in ('--data-subdir', '-gr', '-ls', '-lbs', '--multi_svd_ratios'):
                 self.assertEqual(len(set(values(flag))), 1)
             self.assertEqual(len(set(values('--run_log_dir'))), 4)
+            if dataset == 'Cifar100':
+                legacy = root/'cnn_k1_cifar100_legacy_commands.sh'
+                historical_rows = [shlex.split(line.strip()[1:-1]) for line in legacy.read_text().splitlines()
+                                   if line.lstrip().startswith('"')]
+                self.assertEqual(rows[0], historical_rows[0])
+                for command, old in zip(rows[1:], historical_rows[1:]):
+                    self.assertTrue(command[command.index('--multi_clip_text_cache')+1].endswith(
+                        'Cifar100_FineLabels_ViT-B-32_a_photo_of_OBJ.pt'))
+                    for flag in ('-exp_name', '-sfn', '--run_log_dir', '--h5_result_root', '--final-model-root'):
+                        self.assertNotEqual(command[command.index(flag)+1], old[old.index(flag)+1])

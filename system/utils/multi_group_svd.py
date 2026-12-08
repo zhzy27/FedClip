@@ -307,6 +307,7 @@ def load_checkpoint(path, device='cpu'):
 
 def save_models(server):
     from utils import multi_group_head as multi_heads
+    from utils import multi_protected_tail as tail
     import torch
     from common.experiment import rng_state, write_json
     root = Path(server.save_folder_name)
@@ -333,11 +334,12 @@ def save_models(server):
     if getattr(server.args,'multi_last_epoch_protocol',False):
         from utils.multi_last_epoch_proto import protocol as post_protocol
         common.update(last_epoch_prototypes=post_protocol(server.args),group_source=server.group_reuse_receipt)
+    ordered = tail.save_ordered(server, root) if tail.enabled(server.args) else {}
     for column, model in enumerate(server.global_model_set):
         torch.save(dict(common, **model_spec(server.args, model=model), model_family=server.args.model_family,
             svd_initialization=initialization_protocol(server.args),
             state_dict=model.state_dict(), model_id=column, role='post_aggregation_full_server',
-            completed_train_count=server.loop_round+1), root/f'Server_model_{column}.pt')
+            completed_train_count=server.loop_round+1, **ordered), root/f'Server_model_{column}.pt')
     for client in server.clients:
         for column in range(server.K):
             torch.save(client_payload(client, column, **common,

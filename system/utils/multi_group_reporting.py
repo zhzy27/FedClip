@@ -269,6 +269,7 @@ def write_multi_manifest(server, path=None):
     if post_proto.enabled(server.args):
         values['last_epoch_prototypes']=post_proto.manifest_value(server)
     elif avg_proto.enabled(server.args):
+        from utils import multi_protected_tail as tail
         values['single_model_Avg_prototype_ablation']=avg_proto.manifest_value(server)
         values['single_model_Avg_prototype_ablation']['actual_client_models']=[dict(client_id=c.id,
             rank_rate=c.model_set[0].ratio_LR,trainable_parameter_count=sum(p.numel() for p in c.model_set[0].parameters() if p.requires_grad),
@@ -279,6 +280,9 @@ def write_multi_manifest(server, path=None):
             clustering_execution='none_all_clients_Avg',
             loading="m,payload=utils.multi_group_svd.load_checkpoint(path,device); m.eval()",
             deployment='Client_i_model_0.pt: ordinary post-local primary prediction; original classifier; Server_model_0.pt: post-Avg')
+        if tail.enabled(server.args):
+            values['deployment'] = ('Client_i_model_0.pt: ordinary post-local primary prediction; original classifier; '
+                                    f'Server_model_0.pt: complete model after {server.args.multi_svd_aggregation}')
         if avg_proto.extended(server.args):
             values['objective']='CE + configured original low-rank F + configured class-sample raw prototype MSE; source/use phase explicit in protocol'
     elif proto_requested(server.args):
@@ -303,6 +307,7 @@ def save_multi_reports(server):
         aggregation_metrics=server.aggregation_records, aggregation_weights=server.weight_records,
         server_geometry=server.geometry_records, warmup_metrics=getattr(server,'warmup_records',[]))
     from utils import multi_rank_partition as rank_aggregation
+    from utils import multi_protected_tail as tail
     from utils import multi_fc1_tail_scale as tail_scale
     if tail_scale.enabled(server.args):tables['fc1_tail_scale_downloads']=tail_scale.rows(server)
     from utils import multi_svd_spectral as spectral
@@ -326,7 +331,10 @@ def save_multi_reports(server):
     if rank_aggregation.reporting(server.args):
         tables.update(rank_partitions=server.rank_partition_records,rank_spectrum=server.rank_spectrum_records,
                       rank_aggregation=server.rank_aggregation_records)
-    if fc1_rank.uses_shared_download(server.args):
+    if tail.enabled(server.args):
+        tables.update(tail_downloads=server.tail_downloads, tail_aggregation=server.tail_layers,
+                      tail_segments=server.tail_segments)
+    elif fc1_rank.uses_shared_download(server.args):
         tables['fc1_download_spectrum'] = server.fc1_download_records
     if resnet.enabled(server.args):
         tables['resnet_downloads'] = server.resnet_download_records

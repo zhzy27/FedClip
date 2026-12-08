@@ -14,7 +14,8 @@ LAYERS=('conv2','fc1','fc2')
 
 
 def add_options(parser):
-    parser.add_argument('--multi_svd_aggregation',choices=['full_avg','rank_partition'],default='full_avg')
+    from utils.multi_protected_tail import MODES
+    parser.add_argument('--multi_svd_aggregation',choices=['full_avg','rank_partition',*MODES],default='full_avg')
     parser.add_argument('--multi_rank_spectrum',type=int,choices=[0,1],default=None,
         help='Read-only sampled spectrum: default ON for rank_partition, OFF for old full_avg')
     parser.add_argument('--multi_rank_spectrum_rounds',default=None,
@@ -34,19 +35,22 @@ def reporting(args):return enabled(args) or spectrum_enabled(args)
 
 
 def validate(args):
+    from utils import multi_protected_tail as tail
+
     for key,value in dict(multi_svd_aggregation='full_avg',multi_rank_spectrum=None,multi_rank_spectrum_rounds=None,
                           multi_rank_spectrum_client_id=0).items():
         if not hasattr(args,key):setattr(args,key,value)
-    if getattr(args,'multi_svd_aggregation','full_avg') not in ('full_avg','rank_partition'):raise ValueError('Invalid multi_svd_aggregation')
+    if args.multi_svd_aggregation not in ('full_avg','rank_partition',*tail.MODES):raise ValueError('Invalid multi_svd_aggregation')
     if getattr(args,'multi_rank_spectrum',None) not in (None,0,1):raise ValueError('multi_rank_spectrum must be 0/1')
     requested=getattr(args,'multi_rank_spectrum_rounds',None);cid=getattr(args,'multi_rank_spectrum_client_id',0)
     if not spectrum_enabled(args) and (requested is not None or cid!=0):raise ValueError('Spectrum rounds/client need enabled spectrum diagnostics')
-    if not reporting(args):return
+    if not (reporting(args) or tail.enabled(args)):return
     if (getattr(args,'algorithm','')!='FedMultiGroupProj' or not getattr(args,'multi_avg_proto_ablation',False)
         or not getattr(args,'multi_svd',False) or args.num_server_models!=1 or args.multi_group_mode!='group_avg_only'
         or args.target_head_mode!='shared' or args.target_local_schedule!='joint' or args.join_ratio!=1.
         or getattr(args,'multi_last_epoch_protocol',False) or getattr(args,'multi_head_mode','shared')!='shared'):
-        raise ValueError('Rank partition/spectrum v1 requires full-participation K1 multi_avg_proto_ablation + multi_svd + group_avg_only, shared/joint')
+        raise ValueError('Rank aggregation/spectrum requires full-participation K1 multi_avg_proto_ablation + multi_svd + group_avg_only, shared/joint')
+    tail.validate(args)
     if args.multi_proto_mode not in ('none','global_last_epoch'):
         raise ValueError('Rank partition/spectrum v1 supports none or last-epoch prototypes; no global_pre_train')
     if args.multi_proto_lambda>0 and (getattr(args,'multi_proto_aggregation','client_equal')!='class_sample'
@@ -66,6 +70,10 @@ def validate(args):
 
 def protocol(args):
     from utils.multi_resnet_svd import enabled as resnet_enabled
+    from utils import multi_protected_tail as tail
+
+    if tail.enabled(args):
+        return tail.protocol(args)
 
     resnet = resnet_enabled(args)
     return dict(method=getattr(args,'multi_svd_aggregation','full_avg'),
@@ -261,7 +269,11 @@ def persist(server):
 
 
 def manifest(server):
-    return dict(protocol=protocol(server.args),partition_records=len(getattr(server,'rank_partition_records',[])),
+    from utils import multi_protected_tail as tail
+    value = dict(protocol=protocol(server.args),partition_records=len(getattr(server,'rank_partition_records',[])),
         spectrum_records=len(getattr(server,'rank_spectrum_records',[])),
         spectrum_total_seconds=sum(r['spectrum_seconds'] for r in getattr(server,'rank_spectrum_records',[])),
         partition_aggregation_seconds=sum(r['aggregation_seconds'] for r in getattr(server,'rank_aggregation_records',[])))
+    if tail.enabled(server.args):
+        value.update(tail.manifest(server))
+    return value

@@ -24,6 +24,7 @@ from utils import single_avg_proto as avg_proto
 from utils import multi_last_epoch_proto as post_proto
 from utils import multi_group_head as heads
 from utils import multi_rank_partition as rank_aggregation
+from utils import multi_protected_tail as tail
 from utils import multi_fc1_rank as fc1_rank
 from utils import multi_resnet_svd as resnet
 from utils import multi_clip_alignment as clip_alignment
@@ -82,7 +83,9 @@ class FedMultiGroupProj(Server):
         self.group_records, self.aggregation_records, self.weight_records, self.geometry_records = [], [], [], []
         self.loop_round, self.Budget = -1, []
         self.round_records = []
-        if fc1_rank.uses_shared_download(args):
+        if tail.enabled(args):
+            tail.initialize(self)
+        elif fc1_rank.uses_shared_download(args):
             self.fc1_download_records = []
         if resnet.enabled(args):
             self.resnet_download_records = []
@@ -157,6 +160,7 @@ class FedMultiGroupProj(Server):
         print(f'FIXED groups={self.groups}; fingerprint={self.group_payload["group_fingerprint"]}')
 
     def aggregate_parameters(self):
+        if tail.enabled(self.args):return tail.aggregate(self)
         if rank_aggregation.enabled(self.args):return rank_aggregation.aggregate(self)
         if heads.enabled(self.args):return heads.aggregate(self)
         # All references stay unchanged until ALL K kernels have completed.
@@ -208,12 +212,15 @@ class FedMultiGroupProj(Server):
             started = time.perf_counter()
             print(f'\n{"="*76}\nFedMultiGroupProj phase={phase}, loop_round={loop}, completed_train_count={loop+1}; N={self.num_clients} x K={self.K}\n{"="*76}')
             self.selected_clients = self.select_clients()
-            fc1_download = fc1_rank.Download(self) if fc1_rank.uses_shared_download(self.args) else None
+            tail_download = tail.Download(self) if tail.enabled(self.args) else None
+            fc1_download = fc1_rank.Download(self) if tail_download is None and fc1_rank.uses_shared_download(self.args) else None
             resnet_download = resnet.Download(resnet.factorized_layers(self.args)) if resnet.enabled(self.args) else None
             download_started = time.perf_counter()
             for client in self.clients:
                 if heads.enabled(self.args):heads.bind_roles(client,self)
-                if resnet_download is not None:
+                if tail_download is not None:
+                    client.set_parameters(self.global_model_set, loop, tail_download=tail_download)
+                elif resnet_download is not None:
                     client.set_parameters(self.global_model_set, loop, resnet_download=resnet_download)
                 elif fc1_download is None:
                     client.set_parameters(self.global_model_set, loop)
@@ -225,6 +232,11 @@ class FedMultiGroupProj(Server):
                     bind_assignment(client,self)
             if fc1_download is not None:
                 fc1_download.triplet = None
+            if tail_download is not None:
+                if str(self.device).startswith('cuda'):
+                    torch.cuda.synchronize(self.device)
+                tail_download.finish(self, time.perf_counter()-download_started)
+                self.tail_download = tail_download
             if resnet_download is not None:
                 if str(self.device).startswith('cuda'):
                     torch.cuda.synchronize(self.device)

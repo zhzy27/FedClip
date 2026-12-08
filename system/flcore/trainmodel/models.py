@@ -796,7 +796,8 @@ def _checked_singular_value_transform(singular, rank, transform):
     return transformed
 
 
-def Decom_COV(conv_model, ratio_LR=0.5, singular_value_transform=None, svd_observer=None, svd_driver=None):
+def Decom_COV(conv_model, ratio_LR=0.5, singular_value_transform=None, svd_observer=None, svd_driver=None,
+              svd_provider=None):
     # 自动从卷积层获取参数
     in_planes = conv_model.in_channels
     out_planes = conv_model.out_channels
@@ -824,7 +825,10 @@ def Decom_COV(conv_model, ratio_LR=0.5, singular_value_transform=None, svd_obser
 
     # SVD分解
     svd_kwargs = {} if svd_driver is None else dict(driver=svd_driver)
-    U, S, Vh = torch.linalg.svd(A, full_matrices=False, **svd_kwargs)
+    if svd_provider is None:
+        U, S, Vh = torch.linalg.svd(A, full_matrices=False, **svd_kwargs)
+    else:
+        U, S, Vh = svd_provider(A.detach())
 
     # 计算截断秩
     rank = factorized_cov.rank
@@ -3161,7 +3165,7 @@ class Hyper_CNN_512(nn.Module):
         # print("(卷积)恢复低秩模型为完整模型，fc1和fc2已恢复")
 
     def decom_larger_model(self, rank_rate, fc1_svd_observer=None, singular_value_transforms=None, svd_observers=None,
-                           svd_driver=None, fc1_svd_provider=None):
+                           svd_driver=None, fc1_svd_provider=None, svd_providers=None):
         """将完整秩层分解为低秩"""
         if rank_rate >= 1.0:
             return
@@ -3178,14 +3182,22 @@ class Hyper_CNN_512(nn.Module):
             fc1_svd_observer = observers.get('fc1')
         if any(name not in ('conv2', 'fc1', 'fc2') for name in transforms):
             raise ValueError('Unknown singular-value transform layer')
+        providers = {} if svd_providers is None else svd_providers
+        if providers and (set(providers) != set(layers) or fc1_svd_provider is not None
+                          or transforms or observers or fc1_svd_observer is not None or svd_driver is not None):
+            raise ValueError('Shared layer SVD providers must match the factored layers and run alone')
 
         if 'conv2' in layers and isinstance(self.conv2,nn.Conv2d):
-            if transforms.get('conv2') is None and observers.get('conv2') is None:
+            if providers:
+                self.conv2 = Decom_COV(self.conv2, rank_rate, svd_provider=providers['conv2'])
+            elif transforms.get('conv2') is None and observers.get('conv2') is None:
                 self.conv2 = Decom_COV(self.conv2,rank_rate,**svd_kwargs)
             else:
                 self.conv2 = Decom_COV(self.conv2,rank_rate,singular_value_transform=transforms.get('conv2'),svd_observer=observers.get('conv2'),**svd_kwargs)
         if 'fc1' in layers and isinstance(self.fc1, nn.Linear):
-            if fc1_svd_provider is not None:
+            if providers:
+                self.fc1 = Decom_LINEAR(self.fc1, rank_rate, svd_provider=providers['fc1'])
+            elif fc1_svd_provider is not None:
                 if transforms or observers or fc1_svd_observer is not None or svd_driver is not None:
                     raise ValueError('A shared fc1 SVD cannot be combined with legacy SVD options')
                 self.fc1 = Decom_LINEAR(self.fc1, rank_rate, svd_provider=fc1_svd_provider)
@@ -3195,7 +3207,9 @@ class Hyper_CNN_512(nn.Module):
                 self.fc1 = Decom_LINEAR(self.fc1, rank_rate, svd_observer=fc1_svd_observer,
                                         singular_value_transform=transforms.get('fc1'),**svd_kwargs)
         if 'fc2' in layers and isinstance(self.fc2, nn.Linear):
-            if transforms.get('fc2') is None and observers.get('fc2') is None:
+            if providers:
+                self.fc2 = Decom_LINEAR(self.fc2, rank_rate, svd_provider=providers['fc2'])
+            elif transforms.get('fc2') is None and observers.get('fc2') is None:
                 self.fc2 = Decom_LINEAR(self.fc2, rank_rate,**svd_kwargs)
             else:
                 self.fc2 = Decom_LINEAR(self.fc2, rank_rate,singular_value_transform=transforms.get('fc2'),svd_observer=observers.get('fc2'),**svd_kwargs)

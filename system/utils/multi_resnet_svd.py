@@ -1,10 +1,10 @@
 """K1 ResNet families, shared SVD downloads and local rank stages."""
-from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 import time
 
 from flcore.trainmodel import SVD_resnet
+from utils.multi_rank_schedule import WeightedFrozenSchedule
 
 
 FAMILY = 'Decom_resnet18_5'
@@ -189,61 +189,11 @@ class Download:
         self.triplets.clear()
 
 
-class Schedule:
+class Schedule(WeightedFrozenSchedule):
     def __init__(self, client, model, batch_count, optimizer):
-        from flcore.trainmodel.SVD_resnet import FactorizedConv
-        from utils.multi_fc1_rank import batch_plan
-
-        args = client.args
-        self.layers = {path: model.get_submodule(path) for path in scheduled_layers(args)}
-        for group in optimizer.param_groups:
-            if group['momentum'] or group['weight_decay']:
-                raise ValueError('ResNet rank freezing requires zero momentum and weight decay')
-        if not all(isinstance(layer, FactorizedConv) for layer in self.layers.values()):
+        layers = {path: model.get_submodule(path) for path in scheduled_layers(client.args)}
+        if not all(isinstance(layer, SVD_resnet.FactorizedConv) for layer in layers.values()):
             raise ValueError('ResNet schedule requires low-rank residual convolutions')
-        rates = args.multi_svd_effective_ratios
-        assigned = {rates[level] for level in args.multi_svd_effective_assignment if rates[level] <= client.rank_rate}
-        ranks = list(dict.fromkeys(tuple(max(1, round(rate * layer.max_rank)) for layer in self.layers.values())
-                                  for rate in sorted(assigned)))
-        if ranks[-1] != tuple(layer.rank for layer in self.layers.values()):
-            raise RuntimeError('ResNet final stage does not match assigned ranks')
-        cost = [sum(rank * (layer.dim1 + layer.dim2) for rank, layer in zip(stage, self.layers.values()))
-                for stage in ranks]
-        budget, counts = batch_plan('staged_weighted_frozen', cost, client.local_epochs * batch_count, seed=0)
-        self.plan = {size: dict(zip(self.layers, stage)) for size, stage in zip(cost, ranks)}
-        self.plan[0] = dict.fromkeys(self.layers, 0)
-        self.budget = budget
-        self.stages = []
-        self.stage_by_cost = {}
-        previous_size = frozen_size = done = 0
-        for size, count in zip(cost, counts):
-            stage = dict(first_step=done+1 if count else None, last_step=done+count if count else None,
-                         batch_count=count, actual_batches=0, sample_visits=0, new_factor_parameters=size-previous_size,
-                         active_ranks=self.plan[size], frozen_prefix_ranks=self.plan[frozen_size])
-            self.stages.append(stage)
-            self.stage_by_cost[size] = stage
-            previous_size = size
-            if count:
-                frozen_size = size
-                done += count
-
-    @contextmanager
-    def batch(self, step):
-        active, frozen = (self.plan[size] for size in self.budget[step])
-        with ExitStack() as stack:
-            for path, layer in self.layers.items():
-                if active[path] == layer.rank and not frozen[path]:
-                    continue
-                layer._training_rank_prefix = (active[path], frozen[path])
-                stack.callback(delattr, layer, '_training_rank_prefix')
-            yield
-
-    def observe(self, step, samples, ce):
-        stage = self.stage_by_cost[self.budget[step][0]]
-        stage['actual_batches'] += 1
-        stage['sample_visits'] += samples
-
-    def fields(self, steps):
-        if steps != len(self.budget) or any(s['actual_batches'] != s['batch_count'] for s in self.stages):
-            raise RuntimeError('Actual ResNet SGD batches do not match the stage budget')
-        return dict(resnet_rank_stages=self.stages)
+        parameters_per_rank = [layer.dim1 + layer.dim2 for layer in layers.values()]
+        super().__init__(client, layers, parameters_per_rank, batch_count, optimizer,
+                         '_training_rank_prefix', 'resnet_rank_stages')

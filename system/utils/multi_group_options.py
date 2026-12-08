@@ -197,6 +197,8 @@ def validate_multi_group(args):
             args.multi_requested_config['multi_svd_factorized_layers'] = args.multi_svd_factorized_layers
         if getattr(args, 'multi_svd_factorized_layers', None) is not None or getattr(args, 'multi_fc1_local_mode', 'full') != 'full':
             args.multi_requested_config['multi_fc1_local_mode'] = getattr(args, 'multi_fc1_local_mode', 'full')
+        if getattr(args, 'multi_cnn_schedule_layers', 'fc1') != 'fc1':
+            args.multi_requested_config['multi_cnn_schedule_layers'] = args.multi_cnn_schedule_layers
         if resnet.enabled(args):
             args.multi_requested_config.update({key: getattr(args, key, None) for key in
                 ('multi_resnet_local_mode', 'multi_resnet_schedule_layers')})

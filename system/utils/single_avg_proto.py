@@ -323,9 +323,13 @@ def train(client,column=0,*,multicolumn=False):
     head = svd.classifier(model)
     collector=LastEpochStats(head.out_features,head.in_features) if proto and (multicolumn or not pre_train(args)) else None
     loader=client.load_train_data(model_column=column) if multicolumn else client.load_train_data()
-    schedule = fc1_rank.Schedule(client, model.fc1, len(loader), optimizer) if fc1_rank.uses_local_schedule(args) else None
+    schedule = None
     if resnet.enabled(args) and resnet.scheduled_layers(args):
         schedule = resnet.Schedule(client, model, len(loader), optimizer)
+    elif fc1_rank.uses_joint_schedule(args):
+        schedule = fc1_rank.JointSchedule(client, model, len(loader), optimizer)
+    elif fc1_rank.uses_local_schedule(args):
+        schedule = fc1_rank.Schedule(client, model.fc1, len(loader), optimizer)
     started=time.perf_counter();model.train()
     ce_sum=f_sum=mse_sum=weighted_sum=total_sum=feature_norm=feature_square=norm_sum=coef_sum=0.
     visits=steps=valid_visits=triggered=observed=0

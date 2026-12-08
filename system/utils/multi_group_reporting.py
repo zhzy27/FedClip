@@ -211,8 +211,14 @@ def write_multi_manifest(server, path=None):
         freeze_scheduled = getattr(server.args, 'multi_fc1_local_mode', 'full').endswith('_frozen')
         freeze_observed = any(stage['frozen_prefix'] for row in server.training_records
                               for stage in row.get('fc1_stages', ()))
-        scheduled = list(resnet.scheduled_layers(server.args)) if resnet.enabled(server.args) else (['fc1'] if freeze_scheduled else [])
-        frozen = {layer for row in server.training_records for stage in row.get('resnet_rank_stages', ())
+        if resnet.enabled(server.args):
+            scheduled = list(resnet.scheduled_layers(server.args))
+        elif fc1_rank.uses_joint_schedule(server.args):
+            scheduled = factorized_layers
+        else:
+            scheduled = ['fc1'] if freeze_scheduled else []
+        frozen = {layer for row in server.training_records
+                  for key in ('resnet_rank_stages', 'cnn_rank_stages') for stage in row.get(key, ())
                   if stage['batch_count'] for layer, rank in stage['frozen_prefix_ranks'].items() if rank > 0}
         if freeze_observed:
             frozen.add('fc1')
@@ -252,7 +258,7 @@ def write_multi_manifest(server, path=None):
     if avg_proto.enabled(server.args) and svd.enabled(server.args):values['svd_spectral']=spectral.manifest(server)
     from utils import multi_svd_five_round as five
     if five.enabled(server.args):values['five_round_diagnostics']=five.manifest(server)
-    if fc1_rank.uses_local_schedule(server.args):values['fc1_rank_experiment']=fc1_rank.protocol(server.args)
+    values.update(fc1_rank.schedule_metadata(server.args))
     if resnet.enabled(server.args):
         values['resnet_rank_experiment'] = dict(resnet.protocol(server.args),
             total_download_svd_calls=sum(row['svd_calls'] for row in server.resnet_download_records),
@@ -397,7 +403,8 @@ def save_multi_reports(server):
             if avg_proto.enabled(server.args):hf.attrs['fc1_tail_scale_json']=json.dumps(tail_scale.manifest(server))
             if avg_proto.enabled(server.args):hf.attrs['svd_spectral_json']=json.dumps(spectral.manifest(server))
             if five.enabled(server.args):hf.attrs['five_round_diagnostics_json']=json.dumps(five.manifest(server))
-            if fc1_rank.uses_local_schedule(server.args):hf.attrs['fc1_rank_experiment_json']=json.dumps(fc1_rank.protocol(server.args))
+            for key, value in fc1_rank.schedule_metadata(server.args).items():
+                hf.attrs[key + '_json'] = json.dumps(value)
             if resnet.enabled(server.args):hf.attrs['resnet_rank_experiment_json']=json.dumps(resnet.protocol(server.args))
         if multi_heads.enabled(server.args):hf.attrs['multi_head_policy_json']=json.dumps(server.multi_head_policy)
         if requested(server.args):hf.attrs['online_kd_protocol_json']=json.dumps(kd_protocol(server.args))

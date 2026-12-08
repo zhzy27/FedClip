@@ -72,6 +72,86 @@ class SelectiveSVDTests(unittest.TestCase):
             self.assertTrue(fc1.uses_local_schedule(a))
             self.assertEqual(fc1.uses_shared_download(a), selected=='fc1')
 
+    def test_joint_weighted_frozen_schedule_across_all_selected_layers(self):
+        args = options(multi_cnn_schedule_layers='all_factorized',
+                       multi_fc1_local_mode='staged_weighted_frozen',
+                       multi_proto_mode='none', multi_proto_lambda=0.)
+        for selected in (('conv2', 'fc1', 'fc2'), ('conv2', 'fc2')):
+            with self.subTest(selected=selected):
+                args.multi_svd_factorized_layers = selected
+                fc1.validate(args)
+                model = Hyper_CNN_512(n_kernels=4, num_classes=100, ratio_LR=.9,
+                                      hidden_width=32, factorized_layers=selected)
+                client = SimpleNamespace(args=args, local_epochs=5, rank_rate=.9)
+                optimizer = torch.optim.SGD(model.parameters(), lr=.005)
+                schedule = fc1.JointSchedule(client, model, 8, optimizer)
+                self.assertEqual(fc1.schedule_metadata(args)['cnn_rank_experiment']['scheduled_layers'],
+                                 list(selected))
+                factors = {}
+                for name in selected:
+                    layer = getattr(model, name)
+                    factors[name] = ((layer.conv_u, layer.conv_v) if name == 'conv2'
+                                     else (layer.weight_u, layer.weight_v))
+                previous = dict.fromkeys(selected, 0)
+                for stage in schedule.stages:
+                    expected_new = sum((stage['active_ranks'][name] - previous[name]) *
+                                       (u.shape[0] + v.shape[1]) for name, (u, v) in factors.items())
+                    self.assertEqual(stage['new_factor_parameters'], expected_new)
+                    previous = stage['active_ranks']
+                total = sum(u.numel() + v.numel() for u, v in factors.values())
+                self.assertEqual(sum(stage['new_factor_parameters'] for stage in schedule.stages), total)
+                self.assertEqual(sum(stage['batch_count'] for stage in schedule.stages), 40)
+                x, y = torch.randn(2, 3, 32, 32), torch.tensor([0, 1])
+                for step, (stage_cost, _) in enumerate(schedule.budget):
+                    stage = schedule.stage_by_cost[stage_cost]
+                    if step + 1 == stage['first_step']:
+                        old = {name: (u.detach().clone(), v.detach().clone())
+                               for name, (u, v) in factors.items()}
+                        optimizer.zero_grad()
+                        with schedule.batch(step):
+                            ce = torch.nn.functional.cross_entropy(model(x), y)
+                            f = model.frobenius_decay()
+                        for objective in (ce, f):
+                            for name, (u, v) in factors.items():
+                                ug, vg = torch.autograd.grad(objective, (u, v), retain_graph=True)
+                                active = stage['active_ranks'][name]
+                                frozen = stage['frozen_prefix_ranks'][name]
+                                self.assertEqual(torch.count_nonzero(ug[:, :frozen]).item(), 0)
+                                self.assertEqual(torch.count_nonzero(vg[:frozen]).item(), 0)
+                                self.assertEqual(torch.count_nonzero(ug[:, active:]).item(), 0)
+                                self.assertEqual(torch.count_nonzero(vg[active:]).item(), 0)
+                                if active > frozen and objective is f:
+                                    self.assertGreater(torch.count_nonzero(ug[:, frozen:active]).item(), 0)
+                                    self.assertGreater(torch.count_nonzero(vg[frozen:active]).item(), 0)
+                        (ce + .001*f).backward()
+                        optimizer.step()
+                        for name, (u, v) in factors.items():
+                            self.assertFalse(hasattr(getattr(model, name), '_fc1_training_prefix'))
+                            active = stage['active_ranks'][name]
+                            frozen = stage['frozen_prefix_ranks'][name]
+                            old_u, old_v = old[name]
+                            self.assertTrue(torch.equal(u[:, :frozen], old_u[:, :frozen]))
+                            self.assertTrue(torch.equal(v[:frozen], old_v[:frozen]))
+                            self.assertTrue(torch.equal(u[:, active:], old_u[:, active:]))
+                            self.assertTrue(torch.equal(v[active:], old_v[active:]))
+                    schedule.observe(step, len(y), 0.)
+                self.assertEqual(schedule.fields(40)['cnn_rank_stages'], schedule.stages)
+                with torch.no_grad():
+                    self.assertEqual(model(x).shape, (2, 100))
+                    upload = svd.recover_parameters(model)
+                for name, (u, v) in factors.items():
+                    layer = getattr(model, name)
+                    expected = u @ v
+                    if name == 'conv2':
+                        expected = expected.reshape(layer.out_channels, layer.kernel_size,
+                                                    layer.in_channels, layer.kernel_size).permute(0, 2, 1, 3)
+                    torch.testing.assert_close(upload[name+'.weight'], expected)
+
+    def test_joint_schedule_requires_weighted_frozen_cnn(self):
+        with self.assertRaisesRegex(ValueError, 'staged_weighted_frozen'):
+            options(multi_cnn_schedule_layers='all_factorized', multi_fc1_local_mode='staged_equal_frozen',
+                    multi_proto_mode='none', multi_proto_lambda=0.)
+
     def test_real_width_936_parameter_counts(self):
         for rate, expected in ((.15,386612),(.9,1984244)):
             model = Hyper_CNN_512(num_classes=100,ratio_LR=rate,hidden_width=936,factorized_layers=('fc1','fc2'))

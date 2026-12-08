@@ -687,6 +687,13 @@ class TextLogisticRegression(nn.Module):
 
 # ----------------------------SVD分解---------------------------------
 #卷积层分解后的
+def _scheduled_factors(u, v, active, frozen):
+    if not frozen:
+        return u[:, :active], v[:active, :]
+    return (torch.cat((u[:, :frozen].detach(), u[:, frozen:active]), dim=1),
+            torch.cat((v[:frozen, :].detach(), v[frozen:active, :]), dim=0))
+
+
 class FactorizedConv(nn.Module):
     def __init__(self, in_channels, out_channels, rank_rate, padding=None, stride=1, kernel_size=3, bias=False):
         super(FactorizedConv, self).__init__()
@@ -731,7 +738,11 @@ class FactorizedConv(nn.Module):
 
     def forward(self, x):
         # 空间分解: 1xK + Kx1
-        weight_v = self.conv_v.T.reshape(self.in_channels, self.kernel_size, 1, self.rank).permute(3, 0, 2, 1)
+        u, v = self.conv_u, self.conv_v
+        if hasattr(self, '_fc1_training_prefix'):
+            u, v = _scheduled_factors(u, v, *self._fc1_training_prefix)
+        rank = v.shape[0]
+        weight_v = v.T.reshape(self.in_channels, self.kernel_size, 1, rank).permute(3, 0, 2, 1)
         out = F.conv2d(
             x, weight_v, None,
             stride=(1, self.stride),
@@ -740,7 +751,7 @@ class FactorizedConv(nn.Module):
             groups=self.groups
         )
 
-        weight_u = self.conv_u.reshape(self.out_channels, self.kernel_size, self.rank, 1).permute(0, 2, 1, 3)
+        weight_u = u.reshape(self.out_channels, self.kernel_size, rank, 1).permute(0, 2, 1, 3)
         out = F.conv2d(
             out, weight_u, self.bias,
             stride=(self.stride, 1),
@@ -751,7 +762,10 @@ class FactorizedConv(nn.Module):
         return out
 
     def frobenius_loss(self):
-        return torch.sum((self.conv_u @ self.conv_v) ** 2)
+        u, v = self.conv_u, self.conv_v
+        if hasattr(self, '_fc1_training_prefix'):
+            u, v = _scheduled_factors(u, v, *self._fc1_training_prefix)
+        return torch.sum((u @ v) ** 2)
 
     def reconstruct_full_weight(self):
         """重建完整的卷积核权重 (用于聚合)"""
@@ -900,12 +914,7 @@ class FactorizedLinear(nn.Module):
         return self.weight_u @ self.weight_v
 
     def _training_factors(self):
-        active, frozen = self._fc1_training_prefix
-        u, v = self.weight_u, self.weight_v
-        if not frozen:
-            return u[:, :active], v[:active, :]
-        return (torch.cat((u[:, :frozen].detach(), u[:, frozen:active]), dim=1),
-                torch.cat((v[:frozen, :].detach(), v[frozen:active, :]), dim=0))
+        return _scheduled_factors(self.weight_u, self.weight_v, *self._fc1_training_prefix)
         
     def forward(self, x):
         """

@@ -257,7 +257,7 @@ def client_payload(client, column, **metadata):
     from utils import multi_svd_spectral as spectral
     if spectral.enabled(client.args):metadata['svd_spectral']=dict(policy=spectral.policy(client.args),download=getattr(client,'svd_spectral_latest',None))
     from utils import multi_fc1_rank as fc1_rank
-    if fc1_rank.uses_local_schedule(client.args):metadata['fc1_rank_experiment']=fc1_rank.protocol(client.args)
+    metadata.update(fc1_rank.schedule_metadata(client.args))
     if resnet.enabled(client.args):metadata['resnet_rank_experiment']=resnet.protocol(client.args)
     from utils import multi_svd_five_round as five
     if five.enabled(client.args):metadata['five_round_diagnostics']=dict(enabled=True,fixed_cohort=client.id%len(client.args.multi_svd_fixed_cohort_effective_ratios))
@@ -326,7 +326,7 @@ def save_models(server):
     from utils import multi_svd_spectral as spectral
     if spectral.enabled(server.args):common['svd_spectral_policy']=spectral.policy(server.args)
     from utils import multi_fc1_rank as fc1_rank
-    if fc1_rank.uses_local_schedule(server.args):common['fc1_rank_experiment']=fc1_rank.protocol(server.args)
+    common.update(fc1_rank.schedule_metadata(server.args))
     if resnet.enabled(server.args):common['resnet_rank_experiment']=resnet.protocol(server.args)
     from utils import multi_svd_five_round as five
     if five.enabled(server.args):common['five_round_diagnostics']=five.manifest(server)

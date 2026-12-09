@@ -1,17 +1,20 @@
-"""Shared local progressive freezing for aligned capacity stages."""
+"""Shared local rank schedules for aligned capacity stages."""
 from contextlib import ExitStack, contextmanager
 
 
-class WeightedFrozenSchedule:
+class WeightedRankSchedule:
     """Allocate optimizer steps by the additional factor parameters at each stage."""
 
     def __init__(self, client, layers, parameters_per_rank, batch_count, optimizer,
-                 prefix_attribute, stage_field):
+                 prefix_attribute, stage_field, *, mode='staged_weighted_frozen'):
         from utils.multi_fc1_rank import batch_plan
 
+        if mode not in ('staged_weighted', 'staged_weighted_frozen'):
+            raise ValueError('Joint rank schedules require a weighted staged mode')
+        freeze_prefix = mode == 'staged_weighted_frozen'
         for group in optimizer.param_groups:
             if group['momentum'] or group['weight_decay']:
-                raise ValueError('Rank freezing requires zero momentum and weight decay')
+                raise ValueError('Rank schedules require zero momentum and weight decay')
         self.layers = layers
         self.prefix_attribute = prefix_attribute
         self.stage_field = stage_field
@@ -24,7 +27,7 @@ class WeightedFrozenSchedule:
             raise RuntimeError('Final rank stage does not match assigned ranks')
         cost = [sum(rank * size for rank, size in zip(stage, parameters_per_rank))
                 for stage in ranks]
-        budget, counts = batch_plan('staged_weighted_frozen', cost, client.local_epochs * batch_count, seed=0)
+        budget, counts = batch_plan(mode, cost, client.local_epochs * batch_count, seed=0)
         self.plan = {size: dict(zip(self.layers, stage)) for size, stage in zip(cost, ranks)}
         self.plan[0] = dict.fromkeys(self.layers, 0)
         self.budget = budget
@@ -39,7 +42,8 @@ class WeightedFrozenSchedule:
             self.stage_by_cost[size] = stage
             previous_size = size
             if count:
-                frozen_size = size
+                if freeze_prefix:
+                    frozen_size = size
                 done += count
 
     @contextmanager

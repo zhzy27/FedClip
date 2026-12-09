@@ -6,7 +6,7 @@ from pathlib import Path
 import random
 
 from utils.multi_group_svd import factorized_layers
-from utils.multi_rank_schedule import WeightedFrozenSchedule
+from utils.multi_rank_schedule import WeightedRankSchedule
 
 
 MODES = ('full', 'random_weighted', 'random_equal', 'staged_weighted',
@@ -17,7 +17,7 @@ REORDER = 'coverage_reorder'
 def add_options(parser):
     parser.add_argument('--multi_fc1_local_mode', choices=MODES, default='full')
     parser.add_argument('--multi_cnn_schedule_layers', choices=('fc1', 'all_factorized'), default='fc1',
-                        help='Use all decomposed CNN layers together with staged_weighted_frozen')
+                        help='Use all decomposed CNN layers together with staged_weighted or staged_weighted_frozen')
 
 
 def uses_joint_schedule(args):
@@ -44,8 +44,8 @@ def validate(args):
         raise ValueError('Invalid fc1 local schedule')
     if uses_joint_schedule(args):
         if (getattr(args, 'model_family', None) != 'Decom_CNN-5-512'
-                or not getattr(args, 'multi_svd', False) or mode != 'staged_weighted_frozen'):
-            raise ValueError('all_factorized requires a low-rank CNN with staged_weighted_frozen')
+                or not getattr(args, 'multi_svd', False) or mode not in ('staged_weighted', 'staged_weighted_frozen')):
+            raise ValueError('all_factorized requires a low-rank CNN with staged_weighted or staged_weighted_frozen')
     elif mode != 'full' and ('fc1' not in layers or not getattr(args, 'multi_svd', False)):
         raise ValueError(f'{mode} requires low-rank fc1 via --multi_svd and --multi_svd_factorized_layers including fc1')
     if spectral == REORDER and not uses_shared_download(args):
@@ -87,7 +87,8 @@ def schedule_metadata(args):
     if uses_joint_schedule(args):
         layers = list(factorized_layers(args))
         return dict(cnn_rank_experiment=dict(
-            factorized_layers=layers, scheduled_layers=layers, local_mode='staged_weighted_frozen',
+            factorized_layers=layers, scheduled_layers=layers, local_mode=args.multi_fc1_local_mode,
+            freeze_prefix=args.multi_fc1_local_mode == 'staged_weighted_frozen',
             aggregation=getattr(args, 'multi_svd_aggregation', 'full_avg'),
             spectral_mode=getattr(args, 'multi_svd_spectral_mode', 'none'),
             allocation='integer largest remainder by the sum of new U/V parameters across selected layers',
@@ -98,7 +99,7 @@ def schedule_metadata(args):
     return {}
 
 
-class JointSchedule(WeightedFrozenSchedule):
+class JointSchedule(WeightedRankSchedule):
     def __init__(self, client, model, batch_count, optimizer):
         from flcore.trainmodel.models import FactorizedConv, FactorizedLinear
 
@@ -111,8 +112,12 @@ class JointSchedule(WeightedFrozenSchedule):
                 parameters_per_rank.append(layer.in_features + layer.out_features)
             else:
                 raise ValueError('Joint CNN schedule requires low-rank factorized layers')
+        self.mode = client.args.multi_fc1_local_mode
         super().__init__(client, layers, parameters_per_rank, batch_count, optimizer,
-                         '_fc1_training_prefix', 'cnn_rank_stages')
+                         '_fc1_training_prefix', 'cnn_rank_stages', mode=self.mode)
+
+    def fields(self, steps):
+        return dict(super().fields(steps), cnn_local_mode=self.mode, cnn_scheduled_layers=list(self.layers))
 
 
 def assigned_ranks(args, layer):

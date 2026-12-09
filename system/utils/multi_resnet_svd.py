@@ -4,7 +4,7 @@ from functools import partial
 import time
 
 from flcore.trainmodel import SVD_resnet
-from utils.multi_rank_schedule import WeightedFrozenSchedule
+from utils.multi_rank_schedule import WeightedRankSchedule
 
 
 FAMILY = 'Decom_resnet18_5'
@@ -189,7 +189,7 @@ class Download:
         self.triplets.clear()
 
 
-class Schedule(WeightedFrozenSchedule):
+class Schedule(WeightedRankSchedule):
     def __init__(self, client, model, batch_count, optimizer):
         layers = {path: model.get_submodule(path) for path in scheduled_layers(client.args)}
         if not all(isinstance(layer, SVD_resnet.FactorizedConv) for layer in layers.values()):

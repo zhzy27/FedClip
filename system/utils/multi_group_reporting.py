@@ -18,6 +18,7 @@ from utils import single_avg_proto as avg_proto
 from utils import multi_last_epoch_proto as post_proto
 from utils import multi_group_head as _heads
 from utils import multi_fc1_rank as fc1_rank
+from utils import multi_cnn_prefix_eval as cnn_prefix
 from utils import multi_resnet_svd as resnet
 
 
@@ -206,17 +207,23 @@ def write_multi_manifest(server, path=None):
         resume_supported=False, pre_observation_enabled=not server.args.multi_no_pre_eval)
     if avg_proto.enabled(server.args):
         values['loader']['train_shuffle_mode'] = avg_proto.train_shuffle_mode(server.args)
+    if cnn_prefix.enabled(server.args):
+        values['cnn_prefix_evaluation'] = cnn_prefix.protocol(server.args)
     if svd.enabled(server.args):
         factorized_layers = list(svd.factorized_layers(server.args))
-        freeze_scheduled = getattr(server.args, 'multi_fc1_local_mode', 'full').endswith('_frozen')
+        local_mode = getattr(server.args, 'multi_fc1_local_mode', 'full')
+        freeze_scheduled = local_mode.endswith('_frozen')
         freeze_observed = any(stage['frozen_prefix'] for row in server.training_records
                               for stage in row.get('fc1_stages', ()))
         if resnet.enabled(server.args):
             scheduled = list(resnet.scheduled_layers(server.args))
+            scheduled_freeze = scheduled
         elif fc1_rank.uses_joint_schedule(server.args):
             scheduled = factorized_layers
+            scheduled_freeze = scheduled if freeze_scheduled else []
         else:
-            scheduled = ['fc1'] if freeze_scheduled else []
+            scheduled = ['fc1'] if local_mode != 'full' else []
+            scheduled_freeze = scheduled if freeze_scheduled else []
         frozen = {layer for row in server.training_records
                   for key in ('resnet_rank_stages', 'cnn_rank_stages') for stage in row.get(key, ())
                   if stage['batch_count'] for layer, rank in stage['frozen_prefix_ranks'].items() if rank > 0}
@@ -225,7 +232,7 @@ def write_multi_manifest(server, path=None):
         values.update(svd_capacity_protocol=_heads.capacity_metadata(server.args),
             svd_initialization=svd.initialization_protocol(server.args),
             svd_layer_roles=dict(factorized_layers=factorized_layers,
-                scheduled_freeze_layers=scheduled,
+                scheduled_layers=scheduled, scheduled_freeze_layers=scheduled_freeze,
                 frozen_layers=[layer for layer in factorized_layers if layer in frozen],
                 frobenius_layers=factorized_layers if server.args.is_regular and server.args.regular_lamda > 0 else []),
             objective='CE_plus_original_Frobenius' if server.args.is_regular else 'CE_only',
@@ -336,6 +343,8 @@ def save_multi_reports(server):
                       tail_segments=server.tail_segments)
     elif fc1_rank.uses_shared_download(server.args):
         tables['fc1_download_spectrum'] = server.fc1_download_records
+    if cnn_prefix.enabled(server.args):
+        tables['cnn_prefix_evaluation'] = server.cnn_prefix_evaluations
     if resnet.enabled(server.args):
         tables['resnet_downloads'] = server.resnet_download_records
     from utils import multi_group_head as multi_heads

@@ -19,6 +19,7 @@ from utils import multi_last_epoch_proto as post_proto
 from utils import multi_group_head as _heads
 from utils import multi_fc1_rank as fc1_rank
 from utils import multi_cnn_prefix_eval as cnn_prefix
+from utils import multi_cnn_tail_protect as cnn_tail_protect
 from utils import multi_resnet_svd as resnet
 
 
@@ -209,6 +210,8 @@ def write_multi_manifest(server, path=None):
         values['loader']['train_shuffle_mode'] = avg_proto.train_shuffle_mode(server.args)
     if cnn_prefix.enabled(server.args):
         values['cnn_prefix_evaluation'] = cnn_prefix.protocol(server.args)
+    if cnn_tail_protect.enabled(server.args):
+        values['cnn_tail_protection'] = cnn_tail_protect.protocol(server.args)
     if svd.enabled(server.args):
         factorized_layers = list(svd.factorized_layers(server.args))
         local_mode = getattr(server.args, 'multi_fc1_local_mode', 'full')

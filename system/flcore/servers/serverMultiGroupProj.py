@@ -27,6 +27,7 @@ from utils import multi_rank_partition as rank_aggregation
 from utils import multi_protected_tail as tail
 from utils import multi_fc1_rank as fc1_rank
 from utils import multi_cnn_prefix_eval as cnn_prefix
+from utils import multi_cnn_tail_protect as cnn_tail_protect
 from utils import multi_resnet_svd as resnet
 from utils import multi_clip_alignment as clip_alignment
 
@@ -35,6 +36,7 @@ class FedMultiGroupProj(Server):
     def __init__(self, args, times):
         fc1_rank.validate(args)
         cnn_prefix.validate(args)
+        cnn_tail_protect.validate(args)
         rank_aggregation.validate(args)
         from utils.multi_fc1_tail_scale import validate as validate_tail_scale
         validate_tail_scale(args)
@@ -262,8 +264,7 @@ class FedMultiGroupProj(Server):
                     initialization=svd.initialization_protocol(self.args),
                     clients={str(c.id): c.capacity_metadata for c in self.clients}))
             evaluated = evaluation_due(self.args, loop)
-            before = [r for c in self.clients for r in c.observe_models()] if evaluated and not self.args.multi_no_pre_eval else None
-            cnn_prefix.record(self, 'pre', before)
+            before = cnn_prefix.observe_endpoints(self, 'pre', evaluated and not self.args.multi_no_pre_eval)
             for client in self.selected_clients:
                 client.train()
                 self.training_records.extend(dict(loop_round=loop, completed_train_count=loop+1, phase=phase, **r) for r in client.train_stats)
@@ -284,8 +285,7 @@ class FedMultiGroupProj(Server):
             if not avg_proto.enabled(self.args) and not post_proto.enabled(self.args):self.group_evidence.collect(loop, self.global_model_set, self.clients)
             if not avg_proto.enabled(self.args) and not post_proto.enabled(self.args) and phase=='grouped' and loop == self.group_protocol['formation_loop_round']:
                 self._initialize_groups()
-            after = [r for c in self.clients for r in c.observe_models()] if evaluated else None
-            cnn_prefix.record(self, 'post', after)
+            after = cnn_prefix.observe_endpoints(self, 'post', evaluated)
             if evaluated:
                 if phase == 'warmup':
                     record_warmup_evaluation(self, before, after)

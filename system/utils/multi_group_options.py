@@ -14,6 +14,8 @@ def add_multi_group_arguments(parser):
     add_svd_arguments(parser)
     from utils.multi_cnn_prefix_eval import add_arguments as add_prefix_arguments
     add_prefix_arguments(parser)
+    from utils.multi_cnn_tail_protect import add_arguments as add_tail_protect_arguments
+    add_tail_protect_arguments(parser)
     from utils.multi_group_kd_options import add_kd_arguments
     add_kd_arguments(parser)
     from utils.multi_group_proto_options import add_proto_arguments
@@ -75,6 +77,8 @@ def validate_multi_group(args):
     validate_prefix(args)
     from utils.multi_fc1_rank import validate as validate_fc1_rank
     validate_fc1_rank(args)
+    from utils.multi_cnn_tail_protect import validate as validate_tail_protect
+    validate_tail_protect(args)
     from utils.multi_fc1_tail_scale import validate as validate_tail_scale
     validate_tail_scale(args)
     from utils.multi_svd_spectral import validate as validate_spectral

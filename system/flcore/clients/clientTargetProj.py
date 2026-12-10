@@ -46,8 +46,8 @@ class clientTargetProj(Client):
             x = x.to(self.device)
         return x, y.to(self.device)
 
-    def _objective(self, model, x, y):
-        ce = self.loss(model(x), y)
+    def _objective(self, model, x, y, *, logits=None):
+        ce = self.loss(model(x) if logits is None else logits, y)
         regularization = (
             self.args.regular_lamda * model.frobenius_decay()
             if self.args.is_regular == 1 else ce.new_zeros(())

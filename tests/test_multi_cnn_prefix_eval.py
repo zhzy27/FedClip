@@ -83,6 +83,7 @@ class CNNRankAndPrefixTests(unittest.TestCase):
             name: getattr(m.get_submodule(name), '_fc1_training_prefix', None) for name in prefix_eval.DEFAULT_FACTORIZED_LAYERS
         }))
         full = client.observe_models()
+        actual.clear()
         client.load_test_data.reset_mock()
         state = {n: p.clone() for n, p in model.state_dict().items()}
         modes = [module.training for module in model.modules()]
@@ -90,13 +91,13 @@ class CNNRankAndPrefixTests(unittest.TestCase):
         server = SimpleNamespace(args=args, loop_round=1, clients=[client], cnn_prefix_evaluations=[])
         try:
             with patch('torch.linalg.svd', side_effect=AssertionError('Prefix evaluation must not decompose')):
-                prefix_eval.record(server, 'pre', full)
+                self.assertIsNone(prefix_eval.observe_endpoints(server, 'pre', False))
                 self.assertEqual(server.cnn_prefix_evaluations, [])
                 server.loop_round = 0
-                prefix_eval.record(server, 'pre', full)
+                self.assertEqual(prefix_eval.observe_endpoints(server, 'pre', True), full)
                 client.load_test_data.assert_called_once()
-                prefix_eval.record(server, 'post', None)
-                self.assertEqual(client.load_test_data.call_count, 3)
+                self.assertIsNone(prefix_eval.observe_endpoints(server, 'post', False))
+                self.assertEqual(client.load_test_data.call_count, 2)
         finally:
             hook.remove()
         rows = server.cnn_prefix_evaluations
@@ -104,6 +105,8 @@ class CNNRankAndPrefixTests(unittest.TestCase):
         self.assertEqual(rows[0]['layer_ranks'], dict(conv2=72, fc1=720, fc2=461))
         self.assertEqual(rows[1]['layer_ranks'], dict(conv2=30, fc1=296, fc2=189))
         self.assertEqual(rows[0]['correct'], full[0]['correct'])
+        self.assertEqual(rows[0]['correct']-rows[1]['correct'],
+                         rows[1]['prefix_wrong_full_correct']-rows[1]['prefix_correct_full_wrong'])
         self.assertTrue(all(r['test_samples'] == 2 for r in rows))
         self.assertEqual(actual[0], dict.fromkeys(rows[1]['layer_ranks']))
         self.assertEqual(actual[1], {name: (r, 0) for name, r in rows[1]['layer_ranks'].items()})

@@ -1,5 +1,6 @@
 """Read-only full and factor-slot prefix observations for the K1 CNN."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from functools import partial
 
 from utils.multi_fc1_rank import use_prefix
 from utils.multi_group_svd import DEFAULT_FACTORIZED_LAYERS, factorized_layers
@@ -57,29 +58,48 @@ def validate(args):
 def protocol(args):
     return dict(rounds=args.multi_cnn_prefix_eval_rounds, client_ids=args.multi_cnn_prefix_eval_client_ids,
                 full_rank_rate=FULL_RATE, prefix_rank_rate=PREFIX_RATE, layers=list(DEFAULT_FACTORIZED_LAYERS),
-                stages=['pre', 'post'], unit='fraction', method='same-model factor slots in download order')
+                stages=['pre', 'post'], unit='fraction', method='same-model factor slots in download order',
+                flips='same test batch; counts are stored on the prefix row for each pair')
 
 
-def record(server, stage, full_endpoints):
+def prefix_ranks(layers):
+    return {name: max(1, round(PREFIX_RATE*layer.max_rank)) for name, layer in layers.items()}
+
+
+@contextmanager
+def use_factor_prefix(layers, ranks):
+    if any(hasattr(layer, '_fc1_training_prefix') for layer in layers.values()):
+        raise RuntimeError('Prefix observation requires a model outside the local rank schedule')
+    with ExitStack() as stack:
+        for name, layer in layers.items():
+            stack.enter_context(use_prefix(layer, ranks[name], 0))
+        yield
+
+
+def observe_endpoints(server, stage, regular_evaluation):
     args = server.args
     number = server.loop_round+1
     if not enabled(args) or number not in args.multi_cnn_prefix_eval_rounds:
-        return
-    full_by_id = {row['client_id']: row for row in full_endpoints} if full_endpoints is not None else None
-    for cid in args.multi_cnn_prefix_eval_client_ids:
-        client = server.clients[cid]
-        model = client.model_set[0]
-        layers = {name: model.get_submodule(name) for name in DEFAULT_FACTORIZED_LAYERS}
-        if any(hasattr(layer, '_fc1_training_prefix') for layer in layers.values()):
-            raise RuntimeError('Prefix diagnostics require a model outside the local rank schedule')
+        return [row for client in server.clients for row in client.observe_models()] if regular_evaluation else None
+    endpoints = []
+    selected = set(args.multi_cnn_prefix_eval_client_ids)
+    for client in server.clients:
+        if client.id not in selected:
+            if regular_evaluation:
+                endpoints.extend(client.observe_models())
+            continue
+        layers = {name: client.model_set[0].get_submodule(name) for name in DEFAULT_FACTORIZED_LAYERS}
         full_ranks = {name: layer.rank for name, layer in layers.items()}
-        prefix_ranks = {name: max(1, round(PREFIX_RATE*layer.max_rank)) for name, layer in layers.items()}
-        full = full_by_id[cid] if full_by_id is not None else client.observe_models()[0]
-        with ExitStack() as stack:
-            for name, layer in layers.items():
-                stack.enter_context(use_prefix(layer, prefix_ranks[name], 0))
-            prefix = client.observe_models()[0]
-        for variant, rate, ranks, row in (('full', FULL_RATE, full_ranks, full),
-                                          ('prefix', PREFIX_RATE, prefix_ranks, prefix)):
+        ranks = prefix_ranks(layers)
+        [full] = client.observe_models(prefix_context=partial(use_factor_prefix, layers, ranks))
+        paired = full.pop('prefix_pair')
+        prefix = dict(full, correct=paired['correct'], accuracy=paired['correct']/full['test_samples'],
+                      prefix_correct_full_wrong=paired['prefix_correct_full_wrong'],
+                      prefix_wrong_full_correct=paired['prefix_wrong_full_correct'])
+        if regular_evaluation:
+            endpoints.append(full)
+        for variant, rate, layer_ranks, row in (('full', FULL_RATE, full_ranks, full),
+                                                ('prefix', PREFIX_RATE, ranks, prefix)):
             server.cnn_prefix_evaluations.append(dict(row, stage=stage, variant=variant, unit='fraction',
-                loop_round=server.loop_round, completed_train_count=number, rank_rate=rate, layer_ranks=ranks))
+                loop_round=server.loop_round, completed_train_count=number, rank_rate=rate, layer_ranks=layer_ranks))
+    return endpoints if regular_evaluation else None

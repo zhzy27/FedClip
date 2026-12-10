@@ -283,6 +283,7 @@ def train(client,column=0,*,multicolumn=False):
     from utils.multi_group_proto import Features,encode_packet
     from utils import multi_group_svd as svd
     from utils import multi_fc1_rank as fc1_rank
+    from utils import multi_cnn_tail_protect as tail_protection
     from utils import multi_resnet_svd as resnet
     from contextlib import nullcontext
     if (not multicolumn and client.K!=1) or client.download_round is None or client.upload_round==client.download_round:
@@ -330,6 +331,8 @@ def train(client,column=0,*,multicolumn=False):
         schedule = fc1_rank.JointSchedule(client, model, len(loader), optimizer)
     elif fc1_rank.uses_local_schedule(args):
         schedule = fc1_rank.Schedule(client, model.fc1, len(loader), optimizer)
+    protection = tail_protection.TailProtection(client, model, schedule) if tail_protection.enabled(args) else None
+    capture_features = proto or args.multi_proto_diagnostics or clip_lambda
     started=time.perf_counter();model.train()
     ce_sum=f_sum=mse_sum=weighted_sum=total_sum=feature_norm=feature_square=norm_sum=coef_sum=0.
     visits=steps=valid_visits=triggered=observed=0
@@ -338,10 +341,16 @@ def train(client,column=0,*,multicolumn=False):
     for epoch in range(client.local_epochs):
         for x,y in loader:
             x,y=x.to(client.device),y.to(client.device);optimizer.zero_grad()
+            prefix_logits = protection.prefix_forward(x) if protection is not None and protection.active(steps) else None
             with schedule.batch(steps) if schedule is not None else nullcontext():
-                if proto or args.multi_proto_diagnostics or clip_lambda:
-                    with Features(model,feature_position) as capture:
-                        ce,f=clientTargetProj._objective(client,model,x,y);features=capture.get()
+                with Features(model,feature_position) if capture_features else nullcontext() as capture:
+                    if prefix_logits is None:
+                        ce,f=clientTargetProj._objective(client,model,x,y)
+                    else:
+                        full_logits = model(x)
+                        ce,f=clientTargetProj._objective(client,model,x,y,logits=full_logits)
+                    if capture is not None:
+                        features=capture.get()
                         if clip_lambda:
                             clip_mse = mse_loss(features, clip_anchors[y])
                         # Detach NOW: training feature, before backward/step; never retain epoch graphs.
@@ -354,7 +363,8 @@ def train(client,column=0,*,multicolumn=False):
                         if args.multi_proto_diagnostics:
                             z=features.detach();feature_norm+=float(z.norm(dim=1).sum())
                             feature_square+=float(z.square().mean(dim=1).sum());observed+=len(y)
-                else:ce,f=clientTargetProj._objective(client,model,x,y);raw,nvalid=None,0
+                    else:
+                        raw,nvalid=None,0
             # Off/zero/first round: preserve the exact CE+F backward graph.
             weighted=args.multi_proto_lambda*raw if raw is not None else None
             loss=ce+f if weighted is None or nvalid==0 else ce+f+weighted
@@ -362,7 +372,11 @@ def train(client,column=0,*,multicolumn=False):
                 weighted_clip = clip_lambda * clip_mse
                 loss = loss + weighted_clip
             if not torch.isfinite(loss):raise FloatingPointError('Nonfinite Avg prototype objective')
-            loss.backward();cap=args.local_grad_clip
+            extra = protection.gradients(prefix_logits,full_logits,y) if prefix_logits is not None else None
+            loss.backward()
+            if extra is not None:
+                protection.add_gradients(extra)
+            cap=args.local_grad_clip
             if helper is not None:helper.before_clip()
             if cap is not None and cap>0:
                 norm=torch.nn.utils.clip_grad_norm_(params,cap,error_if_nonfinite=True)
@@ -416,6 +430,8 @@ def train(client,column=0,*,multicolumn=False):
                    clip_mse_lambda=clip_lambda)
     if schedule is not None:
         row.update(schedule.fields(steps))
+    if protection is not None:
+        row.update(protection.fields())
     if helper is not None:helper.finish(row)
     if getattr(args,'multi_svd_local_epoch_diagnostics',0):
         row.update(local_epoch_diagnostic_seconds=epoch_observation_seconds,

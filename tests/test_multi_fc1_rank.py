@@ -115,7 +115,7 @@ class Fc1RankTests(unittest.TestCase):
         self.assertEqual(len(jobs),14)
         def value(job,key):return job[job.index(key)+1]
         self.assertEqual({(value(j,'--multi_svd_aggregation'),value(j,'--multi_fc1_local_mode')) for j in jobs},
-                         {(a,m) for a in ('full_avg','rank_partition') for m in fc1.MODES})
+                         {(a,m) for a in ('full_avg','rank_partition') for m in fc1.SINGLE_LAYER_MODES})
         for flag in ('-sfn','--run_log_dir','--h5_result_root','--final-model-root'):
             self.assertEqual(len({value(job,flag) for job in jobs}),14)
         per_job = ('-did','-sfn','--run_log_dir','--h5_result_root','--final-model-root','-exp_name',

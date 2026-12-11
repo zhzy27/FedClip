@@ -331,6 +331,8 @@ def train(client,column=0,*,multicolumn=False):
         schedule = fc1_rank.JointSchedule(client, model, len(loader), optimizer)
     elif fc1_rank.uses_local_schedule(args):
         schedule = fc1_rank.Schedule(client, model.fc1, len(loader), optimizer)
+    mask_unopened = (schedule.mask_unopened_gradients
+                     if getattr(args, 'multi_fc1_local_mode', 'full') == fc1_rank.FULL_FORWARD else None)
     protection = tail_protection.TailProtection(client, model, schedule) if tail_protection.enabled(args) else None
     capture_features = proto or args.multi_proto_diagnostics or clip_lambda
     started=time.perf_counter();model.train()
@@ -376,6 +378,8 @@ def train(client,column=0,*,multicolumn=False):
             loss.backward()
             if extra is not None:
                 protection.add_gradients(extra)
+            if mask_unopened is not None:
+                mask_unopened(steps)
             cap=args.local_grad_clip
             if helper is not None:helper.before_clip()
             if cap is not None and cap>0:

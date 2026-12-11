@@ -31,7 +31,7 @@ class CNNRankAndPrefixTests(unittest.TestCase):
         rng = rng_state()
         batches, stages, prefix_updates = [], [], []
         try:
-            for mode in ('staged_weighted_frozen', 'staged_weighted'):
+            for mode in ('staged_weighted_frozen', 'staged_weighted', fc1.FULL_FORWARD):
                 set_rng(rng)
                 args = config(multi_cnn_schedule_layers='all_factorized', multi_fc1_local_mode=mode)
                 client = SimpleNamespace(args=args, local_epochs=5, rank_rate=.90)
@@ -49,16 +49,25 @@ class CNNRankAndPrefixTests(unittest.TestCase):
                 self.assertEqual([r['actual_batches'] for r in lives], [118, 78, 78, 16, 415])
                 self.assertEqual(lives[-1]['active_ranks'], dict(conv2=72, fc1=720, fc2=461))
                 self.assertEqual(sum(r['sample_visits'] for r in lives), 11250)
-                stages.append([{k: v for k, v in r.items() if k != 'frozen_prefix_ranks'} for r in lives])
+                stages.append([{k: v for k, v in r.items() if k not in
+                                ('frozen_prefix_ranks', 'forward_ranks', 'trainable_prefix_ranks')} for r in lives])
                 batches.append(trace)
                 prefix_updates.append(sum(r['actual_batches'] for r in lives if r['frozen_prefix_ranks']['fc1'] == 0))
                 if mode == 'staged_weighted':
                     self.assertTrue(all(not any(r['frozen_prefix_ranks'].values()) for r in lives))
+                if mode == fc1.FULL_FORWARD:
+                    self.assertTrue(all(r['forward_ranks'] == lives[-1]['active_ranks'] for r in lives))
+                    self.assertEqual([r['trainable_prefix_ranks'] for r in lives], [
+                        dict(conv2=12, fc1=120, fc2=77), dict(conv2=20, fc1=200, fc2=128),
+                        dict(conv2=28, fc1=280, fc2=179), dict(conv2=30, fc1=296, fc2=189),
+                        dict(conv2=72, fc1=720, fc2=461)])
         finally:
             set_rng(rng)
         self.assertEqual(stages[0], stages[1])
+        self.assertEqual(stages[1], stages[2])
         self.assertEqual(batches[0], batches[1])
-        self.assertEqual(prefix_updates, [118, 705])
+        self.assertEqual(batches[1], batches[2])
+        self.assertEqual(prefix_updates, [118, 705, 705])
 
         lowest = Hyper_CNN_512(num_classes=100, hidden_width=2000, ratio_LR=.15)
         client = SimpleNamespace(args=args, local_epochs=5, rank_rate=.15)

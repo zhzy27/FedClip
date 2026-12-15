@@ -28,6 +28,8 @@ from utils import multi_protected_tail as tail
 from utils import multi_fc1_rank as fc1_rank
 from utils import multi_cnn_prefix_eval as cnn_prefix
 from utils import multi_cnn_tail_protect as cnn_tail_protect
+from utils import multi_cnn_epoch_eval as cnn_epoch
+from utils import multi_cnn_local_strategy as cnn_local
 from utils import multi_resnet_svd as resnet
 from utils import multi_clip_alignment as clip_alignment
 
@@ -37,6 +39,8 @@ class FedMultiGroupProj(Server):
         fc1_rank.validate(args)
         cnn_prefix.validate(args)
         cnn_tail_protect.validate(args)
+        cnn_local.validate(args)
+        cnn_epoch.validate(args)
         rank_aggregation.validate(args)
         from utils.multi_fc1_tail_scale import validate as validate_tail_scale
         validate_tail_scale(args)
@@ -212,9 +216,17 @@ class FedMultiGroupProj(Server):
 
     def train(self):
         from utils.multi_group_proto_options import requested as proto_requested
+        track_epoch_cost = cnn_epoch.enabled(self.args)
+        self.cnn_epoch_tests, self.cnn_epoch_training, self.cnn_unit_evals = [], [], []
+        self.cnn_band_rows, self.cnn_clip_gradient_rows, self.cnn_band_coverage = [], [], []
         for loop in range(self.global_rounds+1):
             self.loop_round = loop
             phase = phase_for_loop(self.args, loop)
+            track_cuda = track_epoch_cost and torch.device(self.device).type == 'cuda'
+            if track_cuda:
+                cnn_epoch.sync(self.device)
+                torch.cuda.reset_peak_memory_stats(self.device)
+            self.cnn_endpoint_seconds = self.cnn_unit_seconds = self.cnn_prefix_seconds = 0.
             started = time.perf_counter()
             print(f'\n{"="*76}\nFedMultiGroupProj phase={phase}, loop_round={loop}, completed_train_count={loop+1}; N={self.num_clients} x K={self.K}\n{"="*76}')
             self.selected_clients = self.select_clients()
@@ -243,6 +255,7 @@ class FedMultiGroupProj(Server):
                     torch.cuda.synchronize(self.device)
                 tail_download.finish(self, time.perf_counter()-download_started)
                 self.tail_download = tail_download
+                cnn_local.prepare_round(self, tail_download)
             if resnet_download is not None:
                 if str(self.device).startswith('cuda'):
                     torch.cuda.synchronize(self.device)
@@ -264,10 +277,19 @@ class FedMultiGroupProj(Server):
                     initialization=svd.initialization_protocol(self.args),
                     clients={str(c.id): c.capacity_metadata for c in self.clients}))
             evaluated = evaluation_due(self.args, loop)
-            before = cnn_prefix.observe_endpoints(self, 'pre', evaluated and not self.args.multi_no_pre_eval)
+            epoch_enabled = cnn_epoch.selected(self.args, loop)
+            before = cnn_epoch.observe(self, 'pre', evaluated and not self.args.multi_no_pre_eval, epoch_enabled)
             for client in self.selected_clients:
                 client.train()
                 self.training_records.extend(dict(loop_round=loop, completed_train_count=loop+1, phase=phase, **r) for r in client.train_stats)
+                band_state = getattr(client, 'cnn_band_state', None)
+                if band_state is not None:
+                    self.cnn_band_rows.extend(dict(cnn_epoch.identity(client, row['epoch']), **row)
+                                              for row in band_state.rows)
+                tail_clip = getattr(client, 'cnn_tail_clip_state', None)
+                if tail_clip is not None:
+                    self.cnn_clip_gradient_rows.extend(dict(cnn_epoch.identity(client, row['epoch']), **row)
+                                                       for row in tail_clip.diagnostics())
                 if requested(self.args):
                     from utils.multi_group_kd import persist_client
                     persist_client(self,client)
@@ -285,7 +307,11 @@ class FedMultiGroupProj(Server):
             if not avg_proto.enabled(self.args) and not post_proto.enabled(self.args):self.group_evidence.collect(loop, self.global_model_set, self.clients)
             if not avg_proto.enabled(self.args) and not post_proto.enabled(self.args) and phase=='grouped' and loop == self.group_protocol['formation_loop_round']:
                 self._initialize_groups()
-            after = cnn_prefix.observe_endpoints(self, 'post', evaluated)
+            after = cnn_epoch.observe(self, 'post', evaluated, epoch_enabled)
+            if epoch_enabled:
+                for cid in self.args.multi_cnn_epoch_eval_client_ids:
+                    self.cnn_epoch_tests.extend(self.clients[cid].cnn_epoch_tests)
+                    self.cnn_epoch_training.extend(self.clients[cid].cnn_epoch_online)
             if evaluated:
                 if phase == 'warmup':
                     record_warmup_evaluation(self, before, after)
@@ -305,6 +331,8 @@ class FedMultiGroupProj(Server):
                 # Waiting/publication therefore never skips warmup aggregation.
                 self._initialize_groups()
             model_geometry(self)
+            if track_cuda:
+                cnn_epoch.sync(self.device)
             self.Budget.append(time.perf_counter()-started)
             records = [r for r in self.training_records if r['loop_round'] == loop]
             round_record = dict(loop_round=loop, completed_train_count=loop+1, evaluated=evaluated,
@@ -313,6 +341,15 @@ class FedMultiGroupProj(Server):
                 round_seconds=self.Budget[-1], training_tasks=len(records),
                 actual_sample_visits=sum(r['processed_train_samples'] for r in records),
                 actual_optimizer_steps=sum(r['train_batches'] for r in records))
+            if track_epoch_cost:
+                middle = sum(r.get('cnn_epoch_intermediate_test_seconds', 0.) for r in records)
+                round_record.update(local_training_seconds=sum(r['train_seconds'] for r in records),
+                    extra_evaluation_seconds=middle+self.cnn_unit_seconds+self.cnn_prefix_seconds,
+                    intermediate_test_seconds=middle, band_unit_test_seconds=self.cnn_unit_seconds,
+                    prefix_test_seconds=self.cnn_prefix_seconds,
+                    sampled_pre_post_seconds=self.cnn_endpoint_seconds if epoch_enabled else None,
+                    cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated(self.device) if track_cuda else None,
+                    cuda_peak_reserved_bytes=torch.cuda.max_memory_reserved(self.device) if track_cuda else None)
             self.round_records.append(round_record)
             # Durable, lightweight per-round records; no model tensors in logs.
             from common.experiment import jsonable

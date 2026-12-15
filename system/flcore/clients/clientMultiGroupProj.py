@@ -89,7 +89,7 @@ class clientMultiGroupProj(Client):
         self.train_time_cost['total_cost'] += time.perf_counter()-started
 
     @torch.no_grad()
-    def observe_models(self, *, prefix_context=None):
+    def observe_models(self, *, prefix_context=None, test_ce=False):
         """True endpoint tests; restore all parameters/buffers/modes and RNG even on error."""
         random_state, records = rng_state(), []
         try:
@@ -99,8 +99,9 @@ class clientMultiGroupProj(Client):
                 modes = [(module, module.training) for module in model.modules()]
                 try:
                     model.eval()
-                    correct, samples = 0, 0
+                    correct, samples, ce_sum = 0, 0, 0.
                     prefix_correct = prefix_correct_full_wrong = prefix_wrong_full_correct = 0
+                    prefix_seconds = 0.
                     for x, y in loader:
                         x = x.to(self.device)
                         logits = model(x)
@@ -109,7 +110,10 @@ class clientMultiGroupProj(Client):
                         y = y.to(self.device)
                         full_ok = logits.argmax(dim=1) == y
                         correct += int(full_ok.sum())
+                        if test_ce:
+                            ce_sum += float(torch.nn.functional.cross_entropy(logits, y, reduction='sum'))
                         if prefix_context is not None:
+                            tick = time.perf_counter() if test_ce else None
                             with prefix_context():
                                 prefix_logits = model(x)
                             if not torch.isfinite(prefix_logits).all():
@@ -118,17 +122,23 @@ class clientMultiGroupProj(Client):
                             prefix_correct += int(prefix_ok.sum())
                             prefix_correct_full_wrong += int((prefix_ok & ~full_ok).sum())
                             prefix_wrong_full_correct += int((~prefix_ok & full_ok).sum())
+                            if tick is not None:
+                                prefix_seconds += time.perf_counter()-tick
                         samples += len(y)
                     if samples != self.test_samples or not samples:
                         raise ValueError('Endpoint test sample count differs from audited client count')
                     records.append(dict(client_id=self.id, model_id=column, correct=correct,
                                         test_samples=samples, accuracy=correct/samples))
+                    if test_ce:
+                        records[-1]['test_ce'] = ce_sum/samples
                     if prefix_context is not None:
                         if correct-prefix_correct != prefix_wrong_full_correct-prefix_correct_full_wrong:
                             raise RuntimeError('Paired endpoint counts do not match the accuracy difference')
                         records[-1]['prefix_pair'] = dict(correct=prefix_correct,
                             prefix_correct_full_wrong=prefix_correct_full_wrong,
                             prefix_wrong_full_correct=prefix_wrong_full_correct)
+                        if test_ce:
+                            records[-1]['prefix_pair']['extra_test_seconds'] = prefix_seconds
                     from utils import multi_group_head as multi_heads
                     if multi_heads.enabled(self.args):records[-1].update(multi_heads.endpoint_metadata(self,column))
                 finally:

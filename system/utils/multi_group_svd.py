@@ -242,6 +242,9 @@ def classifier(model):
 
 def client_payload(client, column, **metadata):
     model = client.model_set[column]
+    from utils import multi_cnn_local_strategy as cnn_local
+    if cnn_local.mode(client.args) in cnn_local.BAND_MODES:
+        metadata[cnn_local.KEY] = client.cnn_band_state.checkpoint()
     from utils import multi_group_head as multi_heads
     if multi_heads.enabled(client.args):metadata.update(multi_heads.client_metadata(client,column))
     from utils.multi_group_kd_options import requested,protocol
@@ -300,6 +303,9 @@ def load_checkpoint(path, device='cpu'):
             raise ValueError('Not a supported heterogeneous multi-group checkpoint')
         model = model.to(device)
         model.load_state_dict(payload['state_dict'], strict=True)
+        from utils import multi_cnn_local_strategy as cnn_local
+        if cnn_local.KEY in payload:
+            cnn_local.restore_checkpoint(model, payload)
         return model.eval(), payload
     finally:
         set_rng(state)

@@ -284,6 +284,7 @@ def train(client,column=0,*,multicolumn=False):
     from utils import multi_group_svd as svd
     from utils import multi_fc1_rank as fc1_rank
     from utils import multi_cnn_tail_protect as tail_protection
+    from utils import multi_cnn_epoch_eval as cnn_epoch
     from utils import multi_resnet_svd as resnet
     from contextlib import nullcontext
     if (not multicolumn and client.K!=1) or client.download_round is None or client.upload_round==client.download_round:
@@ -334,6 +335,10 @@ def train(client,column=0,*,multicolumn=False):
     mask_unopened = (schedule.mask_unopened_gradients
                      if getattr(args, 'multi_fc1_local_mode', 'full') == fc1_rank.FULL_FORWARD else None)
     protection = tail_protection.TailProtection(client, model, schedule) if tail_protection.enabled(args) else None
+    band_state = getattr(client, 'cnn_band_state', None)
+    tail_clip = getattr(client, 'cnn_tail_clip_state', None)
+    clip_params = params + band_state.params if band_state is not None and band_state.params else params
+    observe_epoch = not multicolumn and cnn_epoch.selected(args, client.download_round, client.id)
     capture_features = proto or args.multi_proto_diagnostics or clip_lambda
     started=time.perf_counter();model.train()
     ce_sum=f_sum=mse_sum=weighted_sum=total_sum=feature_norm=feature_square=norm_sum=coef_sum=0.
@@ -341,12 +346,15 @@ def train(client,column=0,*,multicolumn=False):
     collection_seconds=0.;collection_batches=0
     epoch_observation_seconds=0.
     for epoch in range(client.local_epochs):
-        for x,y in loader:
+        online = cnn_epoch.OnlineEpoch(client.device) if observe_epoch else None
+        for batch, (x,y) in enumerate(loader):
             x,y=x.to(client.device),y.to(client.device);optimizer.zero_grad()
+            if band_state is not None:
+                band_state.zero_grad()
             prefix_logits = protection.prefix_forward(x) if protection is not None and protection.active(steps) else None
             with schedule.batch(steps) if schedule is not None else nullcontext():
                 with Features(model,feature_position) if capture_features else nullcontext() as capture:
-                    if prefix_logits is None:
+                    if prefix_logits is None and online is None:
                         ce,f=clientTargetProj._objective(client,model,x,y)
                     else:
                         full_logits = model(x)
@@ -375,15 +383,20 @@ def train(client,column=0,*,multicolumn=False):
                 loss = loss + weighted_clip
             if not torch.isfinite(loss):raise FloatingPointError('Nonfinite Avg prototype objective')
             extra = protection.gradients(prefix_logits,full_logits,y) if prefix_logits is not None else None
+            alignment_grads = tail_clip.extra(weighted_clip) if tail_clip is not None else None
             loss.backward()
             if extra is not None:
                 protection.add_gradients(extra)
             if mask_unopened is not None:
                 mask_unopened(steps)
+            if tail_clip is not None:
+                tail_clip.add(alignment_grads or (), epoch+1, sample=batch == 0)
             cap=args.local_grad_clip
             if helper is not None:helper.before_clip()
             if cap is not None and cap>0:
-                norm=torch.nn.utils.clip_grad_norm_(params,cap,error_if_nonfinite=True)
+                norm=torch.nn.utils.clip_grad_norm_(clip_params,cap,error_if_nonfinite=True)
+                if tail_clip is not None:
+                    tail_clip.observe_clip(norm, cap)
             elif args.multi_proto_diagnostics:
                 norms=[p.grad.detach().norm(2).to(params[0].device) for p in params if p.grad is not None]
                 norm=torch.stack(norms).norm(2)
@@ -393,16 +406,29 @@ def train(client,column=0,*,multicolumn=False):
                 norm_sum+=value;coef_sum+=coef;triggered+=int(coef<1.)
             if helper is not None:helper.after_clip(norm if cap is not None and cap>0 or args.multi_proto_diagnostics else None,cap)
             optimizer.step()
+            if band_state is not None:
+                band_state.step()
             ce_value = float(ce.detach())
             if schedule is not None:
                 schedule.observe(steps, len(y), ce_value)
-            ce_sum+=ce_value*len(y);f_sum+=float(f.detach())*len(y)
+            f_value, total_value = float(f.detach()), float(loss.detach())
+            ce_sum+=ce_value*len(y);f_sum+=f_value*len(y)
             mse_sum+=(float(raw.detach()) if raw is not None else 0.)*len(y)
             weighted_sum+=(float(weighted.detach()) if weighted is not None else 0.)*len(y)
             if clip_lambda:
-                clip_sum += float(clip_mse.detach()) * len(y)
-                weighted_clip_sum += float(weighted_clip.detach()) * len(y)
-            total_sum+=float(loss.detach())*len(y);visits+=len(y);steps+=1;valid_visits+=nvalid
+                clip_value, weighted_clip_value = float(clip_mse.detach()), float(weighted_clip.detach())
+                clip_sum += clip_value * len(y)
+                weighted_clip_sum += weighted_clip_value * len(y)
+            total_sum+=total_value*len(y);visits+=len(y);steps+=1;valid_visits+=nvalid
+            if online is not None:
+                online.record(full_logits, y, ce_value, f_value, clip_value if clip_lambda else 0.,
+                              weighted_clip_value if clip_lambda else 0., total_value)
+        if band_state is not None:
+            band_state.after_epoch(epoch+1)
+        if online is not None:
+            online.finish(client, epoch+1)
+            if epoch+1 < client.local_epochs:
+                epoch_observation_seconds += cnn_epoch.intermediate_test(client, epoch+1)
         if getattr(args,'multi_svd_local_epoch_diagnostics',0):
             from utils.multi_svd_five_round import after_training_epoch
             epoch_observation_seconds+=after_training_epoch(client,model,column,epoch+1)
@@ -436,6 +462,13 @@ def train(client,column=0,*,multicolumn=False):
         row.update(schedule.fields(steps))
     if protection is not None:
         row.update(protection.fields())
+    if band_state is not None:
+        row.update(cnn_private_band_count=sum(p.numel() for p in band_state.params),
+                   cnn_private_band_lr=band_state.lr if band_state.params else None)
+    if tail_clip is not None:
+        row.update(tail_clip.fields())
+    if observe_epoch:
+        row['cnn_epoch_intermediate_test_seconds'] = epoch_observation_seconds
     if helper is not None:helper.finish(row)
     if getattr(args,'multi_svd_local_epoch_diagnostics',0):
         row.update(local_epoch_diagnostic_seconds=epoch_observation_seconds,

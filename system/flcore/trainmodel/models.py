@@ -694,6 +694,15 @@ def _scheduled_factors(u, v, active, frozen):
             torch.cat((v[:frozen, :].detach(), v[frozen:active, :]), dim=0))
 
 
+def _scale_rank_bands(layer, u):
+    widths, coefficients = layer._cnn_band_coefficients
+    # Each coefficient multiplies one factor. Its output bias is added afterwards.
+    values = coefficients.to(u)
+    by_slot = torch.cat([u.new_ones(widths[0]),
+                        *(value.expand(width) for value, width in zip(values.unbind(), widths[1:]))])
+    return u * by_slot[:u.shape[1]]
+
+
 class FactorizedConv(nn.Module):
     def __init__(self, in_channels, out_channels, rank_rate, padding=None, stride=1, kernel_size=3, bias=False):
         super(FactorizedConv, self).__init__()
@@ -741,6 +750,8 @@ class FactorizedConv(nn.Module):
         u, v = self.conv_u, self.conv_v
         if hasattr(self, '_fc1_training_prefix'):
             u, v = _scheduled_factors(u, v, *self._fc1_training_prefix)
+        if hasattr(self, '_cnn_band_coefficients'):
+            u = _scale_rank_bands(self, u)
         rank = v.shape[0]
         weight_v = v.T.reshape(self.in_channels, self.kernel_size, 1, rank).permute(3, 0, 2, 1)
         out = F.conv2d(
@@ -928,9 +939,12 @@ class FactorizedLinear(nn.Module):
         """
         if hasattr(self, '_fc1_training_prefix'):
             u, v = self._training_factors()
+            if hasattr(self, '_cnn_band_coefficients'):
+                u = _scale_rank_bands(self, u)
             return F.linear(F.linear(x, v), u, self.bias)
         x = F.linear(x, self.weight_v, None)
-        x = F.linear(x, self.weight_u, self.bias)
+        u = _scale_rank_bands(self, self.weight_u) if hasattr(self, '_cnn_band_coefficients') else self.weight_u
+        x = F.linear(x, u, self.bias)
 
         return x
 

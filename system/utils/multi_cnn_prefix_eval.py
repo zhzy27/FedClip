@@ -76,26 +76,35 @@ def use_factor_prefix(layers, ranks):
         yield
 
 
-def observe_endpoints(server, stage, regular_evaluation):
+def observe_endpoints(server, stage, regular_evaluation, *, ce_client_ids=()):
     args = server.args
     number = server.loop_round+1
+    def observe(client, **kwargs):
+        if client.id in ce_client_ids:
+            kwargs['test_ce'] = True
+        return client.observe_models(**kwargs)
+
     if not enabled(args) or number not in args.multi_cnn_prefix_eval_rounds:
-        return [row for client in server.clients for row in client.observe_models()] if regular_evaluation else None
+        return [row for client in server.clients for row in observe(client)] if regular_evaluation else None
     endpoints = []
     selected = set(args.multi_cnn_prefix_eval_client_ids)
     for client in server.clients:
         if client.id not in selected:
             if regular_evaluation:
-                endpoints.extend(client.observe_models())
+                endpoints.extend(observe(client))
             continue
         layers = {name: client.model_set[0].get_submodule(name) for name in DEFAULT_FACTORIZED_LAYERS}
         full_ranks = {name: layer.rank for name, layer in layers.items()}
         ranks = prefix_ranks(layers)
-        [full] = client.observe_models(prefix_context=partial(use_factor_prefix, layers, ranks))
+        [full] = observe(client, prefix_context=partial(use_factor_prefix, layers, ranks))
         paired = full.pop('prefix_pair')
         prefix = dict(full, correct=paired['correct'], accuracy=paired['correct']/full['test_samples'],
                       prefix_correct_full_wrong=paired['prefix_correct_full_wrong'],
                       prefix_wrong_full_correct=paired['prefix_wrong_full_correct'])
+        prefix.pop('test_ce', None)
+        if 'extra_test_seconds' in paired:
+            prefix['extra_test_seconds'] = paired['extra_test_seconds']
+            server.cnn_prefix_seconds += paired['extra_test_seconds']
         if regular_evaluation:
             endpoints.append(full)
         for variant, rate, layer_ranks, row in (('full', FULL_RATE, full_ranks, full),

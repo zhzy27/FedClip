@@ -16,6 +16,9 @@ def add_multi_group_arguments(parser):
     add_prefix_arguments(parser)
     from utils.multi_cnn_tail_protect import add_arguments as add_tail_protect_arguments
     add_tail_protect_arguments(parser)
+    from utils import multi_cnn_epoch_eval, multi_cnn_local_strategy
+    multi_cnn_local_strategy.add_arguments(parser)
+    multi_cnn_epoch_eval.add_arguments(parser)
     from utils.multi_group_kd_options import add_kd_arguments
     add_kd_arguments(parser)
     from utils.multi_group_proto_options import add_proto_arguments
@@ -87,6 +90,9 @@ def validate_multi_group(args):
     validate_five_round(args)
     from utils.multi_rank_partition import validate as validate_rank_aggregation
     validate_rank_aggregation(args)
+    from utils import multi_cnn_epoch_eval, multi_cnn_local_strategy
+    multi_cnn_local_strategy.validate(args)
+    multi_cnn_epoch_eval.validate(args)
     if args.algorithm != 'FedMultiGroupProj':
         for key, default in dict(multi_warmup_rounds=0, multi_group_basis='single_delta', multi_history_window=None,
             multi_group_publish='', multi_group_wait_seconds=0., multi_group_poll_seconds=1.).items():

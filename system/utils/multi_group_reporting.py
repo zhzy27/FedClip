@@ -20,6 +20,8 @@ from utils import multi_group_head as _heads
 from utils import multi_fc1_rank as fc1_rank
 from utils import multi_cnn_prefix_eval as cnn_prefix
 from utils import multi_cnn_tail_protect as cnn_tail_protect
+from utils import multi_cnn_epoch_eval as cnn_epoch
+from utils import multi_cnn_local_strategy as cnn_local
 from utils import multi_resnet_svd as resnet
 
 
@@ -212,6 +214,12 @@ def write_multi_manifest(server, path=None):
         values['cnn_prefix_evaluation'] = cnn_prefix.protocol(server.args)
     if cnn_tail_protect.enabled(server.args):
         values['cnn_tail_protection'] = cnn_tail_protect.protocol(server.args)
+    if cnn_local.mode(server.args) != 'none' or cnn_epoch.enabled(server.args):
+        values['cnn_local_strategy'] = cnn_local.protocol(server.args)
+    if cnn_epoch.enabled(server.args):
+        values['cnn_epoch_diagnostics'] = cnn_epoch.protocol(server.args)
+        values['cnn_epoch_diagnostics']['timing_device'] = (torch.cuda.get_device_name(server.device)
+            if torch.device(server.device).type == 'cuda' else 'cpu')
     if svd.enabled(server.args):
         factorized_layers = list(svd.factorized_layers(server.args))
         local_mode = getattr(server.args, 'multi_fc1_local_mode', 'full')
@@ -246,6 +254,8 @@ def write_multi_manifest(server, path=None):
             loading="m,payload=utils.multi_group_svd.load_checkpoint(path,device); m.eval()",
             buffers='client-local, retained across SVD downloads; no buffers aggregated',
             svd_diagnostics_enabled=bool(server.args.multi_svd_diagnostics))
+        if cnn_local.mode(server.args) in cnn_local.BAND_MODES:
+            values['prediction_storage'] += '; apply independent private coefficients once through load_checkpoint'
         write_json(Path(server.report_dir())/'capacity_manifest.json', dict(protocol=_heads.capacity_metadata(server.args),
             initialization=svd.initialization_protocol(server.args),
             clients=values['client_capacity_metadata']))
@@ -348,6 +358,14 @@ def save_multi_reports(server):
         tables['fc1_download_spectrum'] = server.fc1_download_records
     if cnn_prefix.enabled(server.args):
         tables['cnn_prefix_evaluation'] = server.cnn_prefix_evaluations
+    if cnn_epoch.enabled(server.args):
+        tables.update(cnn_epoch.tables(server))
+    if cnn_local.mode(server.args) in cnn_local.BAND_MODES or cnn_local.tail_clip_active(server.args):
+        tables['cnn_rank_band_coverage'] = server.cnn_band_coverage
+    if cnn_local.mode(server.args) in cnn_local.BAND_MODES:
+        tables['cnn_rank_band_coefficients'] = server.cnn_band_rows
+    if cnn_local.tail_clip_active(server.args):
+        tables['cnn_tail_clip_gradient_samples'] = server.cnn_clip_gradient_rows
     if resnet.enabled(server.args):
         tables['resnet_downloads'] = server.resnet_download_records
     from utils import multi_group_head as multi_heads
@@ -427,6 +445,10 @@ def save_multi_reports(server):
                 hf.attrs[key + '_json'] = json.dumps(value)
             if resnet.enabled(server.args):hf.attrs['resnet_rank_experiment_json']=json.dumps(resnet.protocol(server.args))
         if multi_heads.enabled(server.args):hf.attrs['multi_head_policy_json']=json.dumps(server.multi_head_policy)
+        if cnn_local.mode(server.args) != 'none' or cnn_epoch.enabled(server.args):
+            hf.attrs['cnn_local_strategy_json'] = json.dumps(cnn_local.protocol(server.args))
+        if cnn_epoch.enabled(server.args):
+            hf.attrs['cnn_epoch_diagnostics_json'] = json.dumps(cnn_epoch.protocol(server.args))
         if requested(server.args):hf.attrs['online_kd_protocol_json']=json.dumps(kd_protocol(server.args))
         if post_proto.enabled(server.args):hf.attrs['last_epoch_prototype_protocol_json']=json.dumps(post_proto.protocol(server.args))
         elif avg_proto.enabled(server.args):

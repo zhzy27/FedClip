@@ -325,15 +325,17 @@ def train(client,column=0,*,multicolumn=False):
     head = svd.classifier(model)
     collector=LastEpochStats(head.out_features,head.in_features) if proto and (multicolumn or not pre_train(args)) else None
     loader=client.load_train_data(model_column=column) if multicolumn else client.load_train_data()
+    warmup_active = fc1_rank.local_warmup_active(args, client.download_round)
+    local_mode = fc1_rank.effective_local_mode(args, client.download_round)
     schedule = None
     if resnet.enabled(args) and resnet.scheduled_layers(args):
         schedule = resnet.Schedule(client, model, len(loader), optimizer)
-    elif fc1_rank.uses_joint_schedule(args):
-        schedule = fc1_rank.JointSchedule(client, model, len(loader), optimizer)
-    elif fc1_rank.uses_local_schedule(args):
-        schedule = fc1_rank.Schedule(client, model.fc1, len(loader), optimizer)
-    mask_unopened = (schedule.mask_unopened_gradients
-                     if getattr(args, 'multi_fc1_local_mode', 'full') == fc1_rank.FULL_FORWARD else None)
+    elif not warmup_active:
+        if fc1_rank.uses_joint_schedule(args):
+            schedule = fc1_rank.JointSchedule(client, model, len(loader), optimizer)
+        elif fc1_rank.uses_local_schedule(args):
+            schedule = fc1_rank.Schedule(client, model.fc1, len(loader), optimizer)
+    mask_unopened = schedule.mask_unopened_gradients if local_mode == fc1_rank.FULL_FORWARD else None
     protection = tail_protection.TailProtection(client, model, schedule) if tail_protection.enabled(args) else None
     band_state = getattr(client, 'cnn_band_state', None)
     tail_clip = getattr(client, 'cnn_tail_clip_state', None)
@@ -460,6 +462,14 @@ def train(client,column=0,*,multicolumn=False):
                    clip_mse_lambda=clip_lambda)
     if schedule is not None:
         row.update(schedule.fields(steps))
+    warmup_rounds = getattr(args, 'multi_cnn_local_warmup_rounds', 0)
+    if warmup_rounds:
+        row.update(effective_local_mode=local_mode, local_warmup_active=warmup_active,
+                   local_warmup_rounds=warmup_rounds)
+        if warmup_active:
+            ranks = {name: model.get_submodule(name).rank for name in svd.factorized_layers(args)}
+            row['cnn_rank_stages'] = [dict(first_step=1, last_step=steps, batch_count=steps,
+                actual_batches=steps, sample_visits=visits, active_ranks=ranks, frozen_prefix_ranks=dict.fromkeys(ranks, 0))]
     if protection is not None:
         row.update(protection.fields())
     if band_state is not None:

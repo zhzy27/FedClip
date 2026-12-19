@@ -16,6 +16,8 @@ def add_multi_group_arguments(parser):
     add_prefix_arguments(parser)
     from utils.multi_cnn_tail_protect import add_arguments as add_tail_protect_arguments
     add_tail_protect_arguments(parser)
+    from utils import multi_cnn_svd_drift
+    multi_cnn_svd_drift.add_arguments(parser)
     from utils import multi_cnn_epoch_eval, multi_cnn_local_strategy
     multi_cnn_local_strategy.add_arguments(parser)
     multi_cnn_epoch_eval.add_arguments(parser)
@@ -90,6 +92,8 @@ def validate_multi_group(args):
     validate_five_round(args)
     from utils.multi_rank_partition import validate as validate_rank_aggregation
     validate_rank_aggregation(args)
+    from utils import multi_cnn_svd_drift
+    multi_cnn_svd_drift.validate(args)
     from utils import multi_cnn_epoch_eval, multi_cnn_local_strategy
     multi_cnn_local_strategy.validate(args)
     multi_cnn_epoch_eval.validate(args)
@@ -213,6 +217,12 @@ def validate_multi_group(args):
             args.multi_requested_config['multi_fc1_local_mode'] = getattr(args, 'multi_fc1_local_mode', 'full')
         if getattr(args, 'multi_cnn_schedule_layers', 'fc1') != 'fc1':
             args.multi_requested_config['multi_cnn_schedule_layers'] = args.multi_cnn_schedule_layers
+        if getattr(args, 'multi_cnn_local_warmup_rounds', 0):
+            args.multi_requested_config['multi_cnn_local_warmup_rounds'] = args.multi_cnn_local_warmup_rounds
+        if multi_cnn_svd_drift.enabled(args):
+            args.multi_requested_config['multi_cnn_svd_drift_diagnostics'] = args.multi_cnn_svd_drift_diagnostics
+        if multi_cnn_svd_drift.reference_enabled(args):
+            args.multi_requested_config['multi_cnn_svd_drift_fp64_reference'] = args.multi_cnn_svd_drift_fp64_reference
         if resnet.enabled(args):
             args.multi_requested_config.update({key: getattr(args, key, None) for key in
                 ('multi_resnet_local_mode', 'multi_resnet_schedule_layers')})

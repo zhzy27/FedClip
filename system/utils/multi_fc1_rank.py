@@ -21,6 +21,26 @@ def add_options(parser):
     parser.add_argument('--multi_fc1_local_mode', choices=MODES, default='full')
     parser.add_argument('--multi_cnn_schedule_layers', choices=('fc1', 'all_factorized'), default='fc1',
                         help='Use all decomposed CNN layers together with a weighted staged mode')
+    parser.add_argument('--multi_cnn_local_warmup_rounds', type=int, default=0,
+                        help='Initial rounds with full local training before joint staged freezing')
+
+
+def local_warmup_active(args, download_round):
+    return download_round < getattr(args, 'multi_cnn_local_warmup_rounds', 0)
+
+
+def effective_local_mode(args, download_round):
+    return 'full' if local_warmup_active(args, download_round) else getattr(args, 'multi_fc1_local_mode', 'full')
+
+
+def local_warmup_metadata(args):
+    rounds = getattr(args, 'multi_cnn_local_warmup_rounds', 0)
+    if not rounds:
+        return {}
+    return dict(multi_cnn_local_warmup_rounds=rounds, configured_local_mode=args.multi_fc1_local_mode,
+                warmup_local_mode='full', post_warmup_local_mode=args.multi_fc1_local_mode,
+                first_staged_train_round=rounds+1, planned_full_rounds=rounds,
+                planned_staged_rounds=args.global_rounds+1-rounds)
 
 
 def uses_joint_schedule(args):
@@ -45,6 +65,19 @@ def validate(args):
     spectral = getattr(args, 'multi_svd_spectral_mode', 'none')
     if mode not in MODES:
         raise ValueError('Invalid fc1 local schedule')
+    warmup = getattr(args, 'multi_cnn_local_warmup_rounds', 0)
+    if type(warmup) is not int or warmup < 0:
+        raise ValueError('multi_cnn_local_warmup_rounds must be a nonnegative integer')
+    if warmup:
+        if warmup >= args.global_rounds+1:
+            raise ValueError('multi_cnn_local_warmup_rounds must be less than the actual training rounds (global_rounds + 1)')
+        if (args.algorithm != 'FedMultiGroupProj' or mode != 'staged_weighted_frozen'
+                or not uses_joint_schedule(args) or layers != DEFAULT_FACTORIZED_LAYERS
+                or getattr(args, 'multi_svd_aggregation', 'full_avg') != 'previous_tail_fill'
+                or getattr(args, 'multi_cnn_local_strategy', 'none') != 'none'
+                or getattr(args, 'multi_cnn_tail_protect_lambda', 0)):
+            raise ValueError('multi_cnn_local_warmup_rounds requires previous_tail_fill and staged_weighted_frozen '
+                             'with all_factorized conv2,fc1,fc2, and no other CNN local strategy')
     if mode == FULL_FORWARD and (not uses_joint_schedule(args) or layers != DEFAULT_FACTORIZED_LAYERS):
         raise ValueError(f'{FULL_FORWARD} requires all_factorized with low-rank conv2,fc1,fc2')
     if uses_joint_schedule(args):

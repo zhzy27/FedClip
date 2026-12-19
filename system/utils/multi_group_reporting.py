@@ -279,6 +279,9 @@ def write_multi_manifest(server, path=None):
     from utils import multi_svd_five_round as five
     if five.enabled(server.args):values['five_round_diagnostics']=five.manifest(server)
     values.update(fc1_rank.schedule_metadata(server.args))
+    values.update(fc1_rank.local_warmup_metadata(server.args))
+    if hasattr(server, 'cnn_svd_drift'):
+        values['cnn_svd_drift_diagnostics'] = server.cnn_svd_drift.manifest()
     if resnet.enabled(server.args):
         values['resnet_rank_experiment'] = dict(resnet.protocol(server.args),
             total_download_svd_calls=sum(row['svd_calls'] for row in server.resnet_download_records),
@@ -358,6 +361,8 @@ def save_multi_reports(server):
         tables['fc1_download_spectrum'] = server.fc1_download_records
     if cnn_prefix.enabled(server.args):
         tables['cnn_prefix_evaluation'] = server.cnn_prefix_evaluations
+    if hasattr(server, 'cnn_svd_drift'):
+        tables.update(server.cnn_svd_drift.tables())
     if cnn_epoch.enabled(server.args):
         tables.update(cnn_epoch.tables(server))
     if cnn_local.mode(server.args) in cnn_local.BAND_MODES or cnn_local.tail_clip_active(server.args):
@@ -443,12 +448,17 @@ def save_multi_reports(server):
             if five.enabled(server.args):hf.attrs['five_round_diagnostics_json']=json.dumps(five.manifest(server))
             for key, value in fc1_rank.schedule_metadata(server.args).items():
                 hf.attrs[key + '_json'] = json.dumps(value)
+            warmup = fc1_rank.local_warmup_metadata(server.args)
+            if warmup:
+                hf.attrs['cnn_local_warmup_json'] = json.dumps(warmup)
             if resnet.enabled(server.args):hf.attrs['resnet_rank_experiment_json']=json.dumps(resnet.protocol(server.args))
         if multi_heads.enabled(server.args):hf.attrs['multi_head_policy_json']=json.dumps(server.multi_head_policy)
         if cnn_local.mode(server.args) != 'none' or cnn_epoch.enabled(server.args):
             hf.attrs['cnn_local_strategy_json'] = json.dumps(cnn_local.protocol(server.args))
         if cnn_epoch.enabled(server.args):
             hf.attrs['cnn_epoch_diagnostics_json'] = json.dumps(cnn_epoch.protocol(server.args))
+        if hasattr(server, 'cnn_svd_drift'):
+            hf.attrs['cnn_svd_drift_diagnostics_json'] = json.dumps(server.cnn_svd_drift.manifest())
         if requested(server.args):hf.attrs['online_kd_protocol_json']=json.dumps(kd_protocol(server.args))
         if post_proto.enabled(server.args):hf.attrs['last_epoch_prototype_protocol_json']=json.dumps(post_proto.protocol(server.args))
         elif avg_proto.enabled(server.args):

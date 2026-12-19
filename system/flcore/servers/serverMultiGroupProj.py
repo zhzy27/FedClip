@@ -28,6 +28,7 @@ from utils import multi_protected_tail as tail
 from utils import multi_fc1_rank as fc1_rank
 from utils import multi_cnn_prefix_eval as cnn_prefix
 from utils import multi_cnn_tail_protect as cnn_tail_protect
+from utils import multi_cnn_svd_drift as cnn_svd_drift
 from utils import multi_cnn_epoch_eval as cnn_epoch
 from utils import multi_cnn_local_strategy as cnn_local
 from utils import multi_resnet_svd as resnet
@@ -42,6 +43,7 @@ class FedMultiGroupProj(Server):
         cnn_local.validate(args)
         cnn_epoch.validate(args)
         rank_aggregation.validate(args)
+        cnn_svd_drift.validate(args)
         from utils.multi_fc1_tail_scale import validate as validate_tail_scale
         validate_tail_scale(args)
         from utils.multi_svd_spectral import validate as validate_spectral
@@ -219,6 +221,9 @@ class FedMultiGroupProj(Server):
         track_epoch_cost = cnn_epoch.enabled(self.args)
         self.cnn_epoch_tests, self.cnn_epoch_training, self.cnn_unit_evals = [], [], []
         self.cnn_band_rows, self.cnn_clip_gradient_rows, self.cnn_band_coverage = [], [], []
+        if cnn_svd_drift.enabled(self.args):
+            self.cnn_svd_drift = cnn_svd_drift.Observer(
+                self.report_dir(),fp64_reference=cnn_svd_drift.reference_enabled(self.args))
         for loop in range(self.global_rounds+1):
             self.loop_round = loop
             phase = phase_for_loop(self.args, loop)
@@ -255,6 +260,10 @@ class FedMultiGroupProj(Server):
                     torch.cuda.synchronize(self.device)
                 tail_download.finish(self, time.perf_counter()-download_started)
                 self.tail_download = tail_download
+                if cnn_svd_drift.enabled(self.args):
+                    diagnostic_start = time.perf_counter()
+                    self.cnn_svd_drift.record(self,tail_download)
+                    drift_seconds = time.perf_counter()-diagnostic_start
                 cnn_local.prepare_round(self, tail_download)
             if resnet_download is not None:
                 if str(self.device).startswith('cuda'):
@@ -341,6 +350,8 @@ class FedMultiGroupProj(Server):
                 round_seconds=self.Budget[-1], training_tasks=len(records),
                 actual_sample_visits=sum(r['processed_train_samples'] for r in records),
                 actual_optimizer_steps=sum(r['train_batches'] for r in records))
+            if cnn_svd_drift.enabled(self.args):
+                round_record['cnn_svd_drift_seconds'] = drift_seconds
             if track_epoch_cost:
                 middle = sum(r.get('cnn_epoch_intermediate_test_seconds', 0.) for r in records)
                 round_record.update(local_training_seconds=sum(r['train_seconds'] for r in records),

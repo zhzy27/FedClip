@@ -49,10 +49,19 @@ class CNNLocalWarmupTests(unittest.TestCase):
                 warmup_config(multi_cnn_local_warmup_rounds=rounds)
         cases = (dict(multi_fc1_local_mode='full'), dict(multi_fc1_local_mode='staged_weighted'),
                  dict(multi_cnn_schedule_layers='fc1'), dict(multi_svd_factorized_layers='fc1'),
-                 dict(multi_svd_aggregation='rank_partition'), dict(multi_cnn_local_strategy='band_reset'))
+                 dict(multi_svd_aggregation='rank_partition'), dict(multi_cnn_local_strategy='band_reset'),
+                 dict(multi_cnn_tail_protect_lambda=.1))
         for changes in cases:
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, 'multi_cnn_local_warmup_rounds'):
                 warmup_config(multi_cnn_local_warmup_rounds=50, **changes)
+
+    def test_full_avg_keeps_aggregation_at_local_switch(self):
+        args = warmup_config(multi_svd_aggregation='full_avg', multi_cnn_local_warmup_rounds=50)
+        for loop, mode in ((0, 'full'), (49, 'full'), (50, FROZEN), (99, FROZEN)):
+            with self.subTest(loop=loop):
+                self.assertEqual(fc1.effective_local_mode(args, loop), mode)
+                self.assertEqual(args.multi_svd_aggregation, 'full_avg')
+        self.assertEqual(fc1.local_warmup_metadata(args)['first_staged_train_round'], 51)
 
     def test_existing_budget_at_formal_width(self):
         args = warmup_config(multi_cnn_local_warmup_rounds=50)

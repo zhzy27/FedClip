@@ -73,10 +73,10 @@ def validate(args):
             raise ValueError('multi_cnn_local_warmup_rounds must be less than the actual training rounds (global_rounds + 1)')
         if (args.algorithm != 'FedMultiGroupProj' or mode != 'staged_weighted_frozen'
                 or not uses_joint_schedule(args) or layers != DEFAULT_FACTORIZED_LAYERS
-                or getattr(args, 'multi_svd_aggregation', 'full_avg') != 'previous_tail_fill'
+                or getattr(args, 'multi_svd_aggregation', 'full_avg') not in ('full_avg', 'previous_tail_fill')
                 or getattr(args, 'multi_cnn_local_strategy', 'none') != 'none'
                 or getattr(args, 'multi_cnn_tail_protect_lambda', 0)):
-            raise ValueError('multi_cnn_local_warmup_rounds requires previous_tail_fill and staged_weighted_frozen '
+            raise ValueError('multi_cnn_local_warmup_rounds requires full_avg or previous_tail_fill, and staged_weighted_frozen '
                              'with all_factorized conv2,fc1,fc2, and no other CNN local strategy')
     if mode == FULL_FORWARD and (not uses_joint_schedule(args) or layers != DEFAULT_FACTORIZED_LAYERS):
         raise ValueError(f'{FULL_FORWARD} requires all_factorized with low-rank conv2,fc1,fc2')

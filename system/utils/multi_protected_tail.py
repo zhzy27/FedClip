@@ -1,4 +1,4 @@
-"""K1 CNN aggregation with protected download positions or previous-tail fill."""
+"""K1 aggregation with protected download positions or previous-tail fill."""
 from functools import partial
 import json
 from pathlib import Path
@@ -8,6 +8,7 @@ import torch
 
 from utils.group_projection import aggregate_group_updates
 from utils.matrix_tail_compensation import matrix_weight, weight_matrix
+from utils import multi_resnet_svd as resnet
 from utils.multi_group_svd import factorized_layers
 from utils.multi_rank_partition import factors, partition_product
 
@@ -27,8 +28,9 @@ def enabled(args):
 def validate(args):
     if not enabled(args):
         return
-    if args.model_family != 'Decom_CNN-5-512':
-        raise ValueError('Protected tails and previous-tail fill require the K1 low-rank CNN')
+    if args.model_family != 'Decom_CNN-5-512' and not (
+            args.multi_svd_aggregation == FILL and resnet.enabled(args)):
+        raise ValueError('Protected tails require the K1 low-rank CNN; previous-tail fill also supports K1 ResNet')
     if (getattr(args, 'multi_svd_spectral_mode', 'none') != 'none'
             or getattr(args, 'multi_fc1_tail_scale_strength', 0.)):
         raise ValueError('Tail aggregation cannot be combined with spectral amplification or fc1 tail scaling')
@@ -95,6 +97,7 @@ class Download:
             self.slots[name] = result
             self.records[name] = dict(layer=name, loop_round=self.loop, completed_train_count=self.loop+1,
                 source_completed_train_count=self.loop, method=self.mode,
+                matrix_shape=list(matrix.shape),
                 source='ordered_tail_slots' if cached is not None else 'ordinary_svd',
                 svd_calls=int(cached is None), shared_factor_seconds=time.perf_counter()-tick)
         return self.slots[name]
@@ -238,7 +241,8 @@ def previous_fill(average, triplet, ranks, samples):
 @torch.no_grad()
 def aggregate(server):
     download = server.tail_download
-    if download is None or download.loop != server.loop_round or server.K != 1:
+    mother = server.global_model_set[0]
+    if download is None or download.mother is not mother or download.loop != server.loop_round or server.K != 1:
         raise RuntimeError('Tail aggregation requires the current round download, before replacing the mother')
     order = [c.id for c in server.selected_clients]
     ids = list(range(server.num_clients))
@@ -246,7 +250,7 @@ def aggregate(server):
             c.download_round != download.loop or c.upload_round != download.loop for c in server.clients)):
         raise RuntimeError('Tail aggregation requires complete fresh K1 uploads')
     start = time.perf_counter()
-    mother, mode = server.global_model_set[0], download.mode
+    mode = download.mode
     params = dict(mother.named_parameters())
     samples = {c.id: c.train_samples for c in server.clients}
     total = sum(samples.values())
@@ -288,7 +292,7 @@ def aggregate(server):
                 result[key] = matrix_weight(updated, layer)
         if not torch.isfinite(result[key]).all():
             raise FloatingPointError(f'Nonfinite tail aggregation result for {name}')
-        layer_rows.append(dict(common, layer=name, uniform_rank_legacy_fallback=uniform,
+        layer_rows.append(dict(common, layer=name, matrix_shape=list(average.shape), uniform_rank_legacy_fallback=uniform,
             aggregation_svd_calls=sum(row['svd_calls'] for row in rows), actual_client_ranks=ranks,
             aggregation_seconds=time.perf_counter()-tick))
         segments.extend(dict(common, layer=name, **row) for row in rows)

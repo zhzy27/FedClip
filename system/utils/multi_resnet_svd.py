@@ -67,7 +67,13 @@ def feature_position(args):
 def add_arguments(parser):
     parser.add_argument('--multi_resnet_local_mode', choices=('full', 'staged_weighted_frozen'), default='full')
     parser.add_argument('--multi_resnet_schedule_layers', default=None,
-                        help='Comma-separated residual convolution paths; default: final-stage convolutions')
+                        help='all_factorized or comma-separated residual convolution paths; default: final stage')
+    parser.add_argument('--multi_resnet_local_warmup_rounds', type=int, default=0,
+                        help='Initial full local-training rounds before ResNet staged freezing')
+
+
+def warmup_active(args, loop):
+    return loop < getattr(args, 'multi_resnet_local_warmup_rounds', 0)
 
 
 def scheduled_layers(args):
@@ -78,6 +84,8 @@ def scheduled_layers(args):
     if value is None:
         return architecture.final_stage_layers
     layers = architecture.layers
+    if value == 'all_factorized':
+        return layers
     paths = tuple(path.strip() for path in value.split(','))
     if len(set(paths)) != len(paths) or any(path not in layers for path in paths):
         raise ValueError('ResNet schedule layers must be unique residual convolution paths')
@@ -87,8 +95,13 @@ def scheduled_layers(args):
 def validate(args):
     mode = getattr(args, 'multi_resnet_local_mode', 'full')
     layers = getattr(args, 'multi_resnet_schedule_layers', None)
+    warmup = getattr(args, 'multi_resnet_local_warmup_rounds', 0)
+    if type(warmup) is not int or warmup < 0:
+        raise ValueError('multi_resnet_local_warmup_rounds must be a nonnegative integer')
+    if warmup and getattr(args, 'multi_cnn_local_warmup_rounds', 0):
+        raise ValueError('CNN and ResNet local warmup cannot be combined')
     if not enabled(args):
-        if mode != 'full' or layers is not None:
+        if mode != 'full' or layers is not None or warmup:
             raise ValueError('ResNet scheduling requires --multi_svd with Decom_resnet18_5 or Decom_resnet8_5')
         return
     if (args.num_server_models != 1 or args.join_ratio != 1. or args.multi_group_mode != 'group_avg_only'
@@ -108,6 +121,12 @@ def validate(args):
         raise ValueError('ResNet SVD requires symmetric SGD with prototypes disabled')
     if mode not in ('full', 'staged_weighted_frozen') or (mode == 'full' and layers is not None):
         raise ValueError('ResNet schedule layers apply only to staged_weighted_frozen')
+    if warmup:
+        if warmup >= args.global_rounds + 1:
+            raise ValueError('multi_resnet_local_warmup_rounds must be less than global_rounds + 1')
+        if (mode != 'staged_weighted_frozen'
+                or getattr(args, 'multi_svd_aggregation', 'full_avg') not in ('full_avg', 'previous_tail_fill')):
+            raise ValueError('ResNet local warmup requires staged_weighted_frozen with full_avg or previous_tail_fill')
     scheduled_layers(args)
 
 
@@ -135,7 +154,10 @@ def create_model(model_class=MODEL_CLASS, **kwargs):
 
 
 def protocol(args):
-    return dict(local_mode=getattr(args, 'multi_resnet_local_mode', 'full'),
+    mode = getattr(args, 'multi_resnet_local_mode', 'full')
+    warmup = getattr(args, 'multi_resnet_local_warmup_rounds', 0)
+    return dict(local_mode=mode, local_warmup_rounds=warmup,
+                first_staged_train_round=warmup+1 if mode == 'staged_weighted_frozen' else None,
                 scheduled_layers=list(scheduled_layers(args)),
                 factorized_layers=list(factorized_layers(args)),
                 stage_budget='largest remainder of summed new U/V parameter counts',
@@ -149,14 +171,17 @@ def actual_layer_ranks(client):
 
 
 class Download:
-    def __init__(self, layers=LAYERS):
+    def __init__(self, layers=LAYERS, *, tail_download=None):
         self.layers = layers
+        self.tail_download = tail_download
         self.triplets = {}
         self.svd_seconds = 0.
 
     def svd(self, path, matrix):
         import torch
 
+        if self.tail_download is not None:
+            return self.tail_download.triplet(path, matrix)
         if path not in self.triplets:
             start = time.perf_counter()
             self.triplets[path] = torch.linalg.svd(matrix, full_matrices=False)
@@ -177,13 +202,23 @@ class Download:
         model.base.ratio_LR = model.ratio_LR = rate
 
     def record(self, server, elapsed):
-        count = len(self.triplets)
+        if self.tail_download is None:
+            triplets = self.triplets
+            count = len(triplets)
+            svd_seconds = self.svd_seconds
+        else:
+            # The aggregation owns these tensors until it has applied the fill.
+            triplets = self.tail_download.slots
+            records = self.tail_download.records.values()
+            count = sum(row['svd_calls'] for row in records)
+            svd_seconds = sum(row['shared_factor_seconds'] for row in records)
         expected = len(self.layers) if any(client.rank_rate < 1. for client in server.clients) else 0
         if count != expected:
             raise RuntimeError(f'ResNet download used {count} SVDs, expected {expected}')
         server.resnet_download_records.append(dict(
             loop_round=server.loop_round, completed_train_count=server.loop_round+1,
-            svd_calls=count, layers=list(self.triplets), svd_seconds=self.svd_seconds, download_seconds=elapsed,
+            svd_calls=count, layers=list(triplets), svd_seconds=svd_seconds, download_seconds=elapsed,
+            matrix_shapes={path: [u.shape[0], vh.shape[1]] for path, (u, _, vh) in triplets.items()},
             server_aggregation=server.args.multi_svd_aggregation,
             layer_ranks_by_capacity={client.capacity_level: actual_layer_ranks(client) for client in server.clients}))
         self.triplets.clear()

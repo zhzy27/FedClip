@@ -226,6 +226,7 @@ def validate_multi_group(args):
         if resnet.enabled(args):
             args.multi_requested_config.update({key: getattr(args, key, None) for key in
                 ('multi_resnet_local_mode', 'multi_resnet_schedule_layers')})
+            args.multi_requested_config['multi_resnet_local_warmup_rounds'] = getattr(args, 'multi_resnet_local_warmup_rounds', 0)
         if getattr(args,'multi_last_epoch_protocol',False):
             args.multi_requested_config.update({key:getattr(args,key,None) for key in
                 ('multi_last_epoch_protocol','multi_proto_scope','multi_group_reuse_policy')})

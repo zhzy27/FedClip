@@ -12,8 +12,10 @@ from flcore.trainmodel.SVD_resnet import Decom_COV, FactorizedConv, Recover_COV,
 from test_resnet_clip_alignment import make_args as legacy_args, make_client as legacy_client
 from test_single_avg_proto import options
 from utils import multi_group_svd as svd, multi_rank_partition as partition, multi_resnet_svd as resnet
+from utils import multi_protected_tail as tail
 from utils.group_projection import aggregate_group_updates
 from utils.multi_group_proto import Features
+from utils.multi_group_reporting import _resnet_accuracy_windows
 
 
 def args_for_resnet(**overrides):
@@ -26,6 +28,118 @@ def args_for_resnet(**overrides):
 class MultiResNetSVDTests(unittest.TestCase):
     def setUp(self):
         torch.set_num_threads(2)
+
+    def test_all_layers_warmup_and_supported_aggregations(self):
+        for family, count in ((resnet.RESNET8_FAMILY, 6), (resnet.FAMILY, 16)):
+            for aggregation in ('full_avg', 'previous_tail_fill'):
+                with self.subTest(family=family, aggregation=aggregation):
+                    args = args_for_resnet(model_family=family, global_rounds=99,
+                        multi_resnet_local_mode='staged_weighted_frozen', multi_resnet_schedule_layers='all_factorized',
+                        multi_resnet_local_warmup_rounds=40, multi_svd_aggregation=aggregation)
+                    self.assertEqual(resnet.scheduled_layers(args), resnet.factorized_layers(args))
+                    self.assertEqual(len(resnet.scheduled_layers(args)), count)
+                    self.assertEqual([resnet.warmup_active(args, loop) for loop in (0,39,40,99)],
+                                     [True,True,False,False])
+                    self.assertEqual(resnet.protocol(args)['first_staged_train_round'], 41)
+            legacy = args_for_resnet(model_family=family, multi_resnet_local_mode='staged_weighted_frozen')
+            self.assertEqual(resnet.scheduled_layers(legacy), resnet.ARCHITECTURES[family].final_stage_layers)
+            self.assertFalse(resnet.warmup_active(legacy, 0))
+
+    def test_invalid_resnet_warmup_and_cnn_protected_methods(self):
+        config = dict(multi_resnet_local_mode='staged_weighted_frozen',global_rounds=99)
+        for changes in (dict(multi_resnet_local_warmup_rounds=-1), dict(multi_resnet_local_warmup_rounds=True),
+                        dict(multi_resnet_local_warmup_rounds=100),
+                        dict(multi_resnet_local_warmup_rounds=40,multi_cnn_local_warmup_rounds=1),
+                        dict(multi_resnet_local_warmup_rounds=40,multi_resnet_local_mode='full'),
+                        dict(multi_resnet_local_warmup_rounds=40,multi_svd_aggregation='rank_partition')):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, '(?i)warmup'):
+                args_for_resnet(**(config | changes))
+        for method in tail.PROTECTED:
+            with self.subTest(method=method), self.assertRaisesRegex(ValueError, 'Protected tails'):
+                args_for_resnet(multi_svd_aggregation=method)
+        with self.assertRaisesRegex(ValueError, 'ResNet scheduling'):
+            options(multi_resnet_local_warmup_rounds=40)
+
+    def test_fill_download_retains_single_shared_triplet_until_release(self):
+        path = 'base.layer_0.conv1'
+        mother = torch.nn.Module()
+        mother.base = torch.nn.Module()
+        mother.base.layer_0 = torch.nn.Module()
+        mother.base.layer_0.conv1 = torch.nn.Conv2d(4, 8, 3)
+        args = args_for_resnet(model_family=resnet.RESNET8_FAMILY, multi_svd_aggregation=tail.FILL)
+        server = SimpleNamespace(args=args, loop_round=0, global_model_set=[mother],
+                                 resnet_download_records=[], tail_downloads=[])
+        with patch.object(tail, 'factorized_layers', return_value=(path,)):
+            owned = tail.Download(server)
+        adapter = resnet.Download((path,), tail_download=owned)
+        clients = []
+        with patch.object(torch.linalg, 'svd', wraps=torch.linalg.svd) as svd_call:
+            for i, rate in enumerate(resnet.DEFAULT_RATES):
+                model = copy.deepcopy(mother)
+                adapter.decompose(model, rate)
+                rank = model.get_submodule(path).rank
+                self.assertEqual(rank, max(1,round(12*rate)))
+                clients.append(SimpleNamespace(id=i, capacity_level=i, rank_rate=rate, model_set=[model],
+                                               capacity_metadata=[{'layers':{path:{'rank':rank}}}]))
+        self.assertEqual(svd_call.call_count, 1)
+        server.clients = clients
+        owned.finish(server, .1)
+        adapter.record(server, .1)
+        self.assertEqual(server.resnet_download_records[0]['matrix_shapes'], {path:[24,12]})
+        self.assertEqual(server.resnet_download_records[0]['svd_calls'], 1)
+        self.assertEqual(server.tail_downloads[0]['actual_client_ranks'], owned.ranks[path])
+        self.assertFalse(adapter.triplets)
+        self.assertEqual(len(owned.slots), 1)
+        owned.release()
+        self.assertFalse(owned.slots)
+
+    def test_resnet_accuracy_windows_use_fixed_rounds(self):
+        records = [dict(completed_train_count=i, post_local_accuracy=([.9,.8,.7,.6][(i-1)//25]))
+                   for i in range(1,101)]
+        windows = _resnet_accuracy_windows(records)
+        self.assertEqual(windows['r1_r40'], dict(best=.9,best_completed_train_count=1,evaluation_count=40))
+        self.assertEqual(windows['r41_r100'], dict(best=.8,best_completed_train_count=41,evaluation_count=60))
+        self.assertEqual([windows[name] for name in ('r40','r41','r100')], [.8,.8,.6])
+        self.assertAlmostEqual(windows['r81_r100_mean'], .6)
+        self.assertIsNone(_resnet_accuracy_windows(records[:3])['r81_r100_mean'])
+
+    def test_uniform_resnet_fill_returns_ordinary_avg_exactly(self):
+        args = args_for_resnet(model_family=resnet.RESNET8_FAMILY, multi_svd_aggregation=tail.FILL)
+        mother = torch.nn.Module()
+        mother.conv = torch.nn.Conv2d(4, 8, 3, bias=True)
+        mother.head = torch.nn.Linear(8, 2)
+        clients, uploads, counts = [], [], (2, 7)
+        for cid, count in enumerate(counts):
+            model = copy.deepcopy(mother)
+            model.conv = FactorizedConv(4, 8, .5, bias=True)
+            recovered = copy.deepcopy(model)
+            recovered.conv = Recover_COV(model.conv)
+            values = dict(recovered.named_parameters())
+            uploads.append(values)
+            clients.append(SimpleNamespace(id=cid, train_samples=count, upload_round=0, download_round=0,
+                                           model_set=[model], full_upload_parameters=lambda *_, p=values: p))
+        weights = {cid: count/sum(counts) for cid, count in enumerate(counts)}
+        expected = aggregate_group_updates(dict(mother.named_parameters()),
+            lambda: ((cid, weights[cid], values) for cid, values in enumerate(uploads)),
+            weights, [0, 1], 'group_avg_only')[0]
+        with tempfile.TemporaryDirectory() as directory:
+            server = SimpleNamespace(K=1, groups=[[0,1]], args=args, global_model_set=[mother], device='cpu',
+                num_clients=2, loop_round=0, clients=clients, selected_clients=clients,
+                aggregation_records=[], weight_records=[], report_dir=lambda: directory)
+            tail.initialize(server)
+            with patch.object(tail, 'factorized_layers', return_value=('conv',)):
+                download = tail.Download(server)
+            download.triplet('conv', mother.conv.weight.detach().permute(0,2,1,3).reshape(24,12))
+            download.finish(server, 0.)
+            server.tail_download = download
+            with patch.object(torch.linalg, 'svd', side_effect=AssertionError('aggregation must not use SVD')):
+                tail.aggregate(server)
+            self.assertTrue(server.tail_layers[0]['uniform_rank_legacy_fallback'])
+            self.assertEqual(server.tail_segments, [])
+            self.assertIsNone(server.tail_download)
+            self.assertFalse(download.slots)
+        for name, param in mother.named_parameters():
+            self.assertTrue(torch.equal(param, expected[name]), name)
 
     def test_default_capacities_and_dense_mother(self):
         args = args_for_resnet(multi_avg_proto_ablation=False)

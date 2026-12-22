@@ -164,7 +164,23 @@ def primary_summary(server):
         grouped_train_count=max(0,server.loop_round+1-getattr(server.args,'multi_warmup_rounds',0)),
         last10_loop_rounds=[p['loop_round'] for p in server.primary_records[-10:]],
         last20_loop_rounds=[p['loop_round'] for p in server.primary_records[-20:]])
+    if resnet.enabled(server.args):
+        result['resnet_accuracy_windows'] = _resnet_accuracy_windows(server.primary_records)
     return result
+
+
+def _resnet_accuracy_windows(records):
+    points = {row['completed_train_count']: row['post_local_accuracy'] for row in records}
+
+    def peak(first, last):
+        rounds = [round_ for round_ in points if first <= round_ <= last]
+        best = max(rounds, key=points.__getitem__) if rounds else None
+        return dict(best=points.get(best), best_completed_train_count=best, evaluation_count=len(rounds))
+
+    last20 = [value for round_, value in points.items() if 81 <= round_ <= 100]
+    return dict(r1_r40=peak(1, 40), r41_r100=peak(41, 100), r40=points.get(40), r41=points.get(41),
+                r100=points.get(100), r81_r100_mean=float(np.mean(last20)) if last20 else None,
+                r81_r100_evaluation_count=len(last20))
 
 
 def write_multi_manifest(server, path=None):

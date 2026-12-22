@@ -237,14 +237,15 @@ class FedMultiGroupProj(Server):
             self.selected_clients = self.select_clients()
             tail_download = tail.Download(self) if tail.enabled(self.args) else None
             fc1_download = fc1_rank.Download(self) if tail_download is None and fc1_rank.uses_shared_download(self.args) else None
-            resnet_download = resnet.Download(resnet.factorized_layers(self.args)) if resnet.enabled(self.args) else None
+            resnet_download = (resnet.Download(resnet.factorized_layers(self.args), tail_download=tail_download)
+                               if resnet.enabled(self.args) else None)
             download_started = time.perf_counter()
             for client in self.clients:
                 if heads.enabled(self.args):heads.bind_roles(client,self)
-                if tail_download is not None:
-                    client.set_parameters(self.global_model_set, loop, tail_download=tail_download)
-                elif resnet_download is not None:
+                if resnet_download is not None:
                     client.set_parameters(self.global_model_set, loop, resnet_download=resnet_download)
+                elif tail_download is not None:
+                    client.set_parameters(self.global_model_set, loop, tail_download=tail_download)
                 elif fc1_download is None:
                     client.set_parameters(self.global_model_set, loop)
                 else:

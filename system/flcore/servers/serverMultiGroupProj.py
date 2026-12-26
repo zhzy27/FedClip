@@ -24,6 +24,7 @@ from utils import single_avg_proto as avg_proto
 from utils import multi_last_epoch_proto as post_proto
 from utils import multi_group_head as heads
 from utils import multi_rank_partition as rank_aggregation
+from utils import multi_aggregation_direction as agg_pair
 from utils import multi_protected_tail as tail
 from utils import multi_fc1_rank as fc1_rank
 from utils import multi_cnn_prefix_eval as cnn_prefix
@@ -110,6 +111,8 @@ class FedMultiGroupProj(Server):
         seed_control(args)  # AFTER base Client's historical manual_seed(0).
         self.training_start_rng = rng_state()
         rank_aggregation.initialize(self)
+        if agg_pair.enabled(args):
+            self.aggregation_pair = agg_pair.Observer(self)
         from utils import multi_svd_five_round as five
         five.configure(self)
         write_multi_manifest(self)
@@ -178,6 +181,8 @@ class FedMultiGroupProj(Server):
         print(f'FIXED groups={self.groups}; fingerprint={self.group_payload["group_fingerprint"]}')
 
     def aggregate_parameters(self):
+        if agg_pair.active(self.args):
+            return agg_pair.aggregate(self)
         if tail.enabled(self.args):return tail.aggregate(self)
         if rank_aggregation.enabled(self.args):return rank_aggregation.aggregate(self)
         if heads.enabled(self.args):return heads.aggregate(self)
@@ -245,6 +250,10 @@ class FedMultiGroupProj(Server):
             fc1_download = fc1_rank.Download(self) if tail_download is None and fc1_rank.uses_shared_download(self.args) else None
             resnet_download = (resnet.Download(resnet.factorized_layers(self.args), tail_download=tail_download)
                                if resnet.enabled(self.args) else None)
+            observer = getattr(self, 'aggregation_pair', None)
+            pair = agg_pair.Download(self) if agg_pair.active(self.args) else None
+            if pair is not None:
+                self.pair_download = pair
             download_started = time.perf_counter()
             recipients = self.selected_clients if self.partial_join else self.clients
             for client in recipients:
@@ -253,6 +262,8 @@ class FedMultiGroupProj(Server):
                     client.set_parameters(self.global_model_set, loop, resnet_download=resnet_download)
                 elif tail_download is not None:
                     client.set_parameters(self.global_model_set, loop, tail_download=tail_download)
+                elif pair is not None:
+                    client.set_parameters(self.global_model_set, loop, pair=pair)
                 elif fc1_download is None:
                     client.set_parameters(self.global_model_set, loop)
                 else:
@@ -265,6 +276,8 @@ class FedMultiGroupProj(Server):
                 for client in self.clients:
                     if client.id not in tail_download.selected:
                         client.initialize_untrained(tail_download)
+            if pair is not None:
+                pair.finish(self, tail_download)
             if fc1_download is not None:
                 fc1_download.triplet = None
             if tail_download is not None:
@@ -301,6 +314,8 @@ class FedMultiGroupProj(Server):
             epoch_enabled = cnn_epoch.selected(self.args, loop)
             before = (participation.observe(self, 'pre') if self.partial_join else
                       cnn_epoch.observe(self, 'pre', evaluated and not self.args.multi_no_pre_eval, epoch_enabled))
+            if observer is not None:
+                observer.check_real_pre(self, before)
             for client in self.selected_clients:
                 client.train()
                 if self.partial_join:

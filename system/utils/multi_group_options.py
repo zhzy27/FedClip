@@ -256,7 +256,9 @@ def multi_preview(args):
     data = audit_image_clients(args, k1_image_spec(args))
     anchors = cache_for_dataset(args, data)[1] if getattr(args, 'multi_clip_mse_lambda', 0.) else None
     from utils.multi_participation import plan
-    return dict(training_started=False, algorithm=args.algorithm, requested=args.multi_requested_config,
+    from utils import multi_aggregation_direction as agg_pair
+    extra = {'aggregation_pair': agg_pair.preview(args, data)} if agg_pair.enabled(args) else {}
+    return dict(**extra, training_started=False, algorithm=args.algorithm, requested=args.multi_requested_config,
                 participation=plan(args),
                 grouping_protocol=grouping_protocol(args), planned_warmup_rounds=args.multi_warmup_rounds,
                 planned_grouped_rounds=args.global_rounds+1-args.multi_warmup_rounds,

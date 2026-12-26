@@ -10,6 +10,19 @@ from flcore.clients.clientTargetProj import clientTargetProj
 from utils.multi_group_svd import recover_parameters, distance_squared, model_capacity, client_payload
 
 
+@torch.no_grad()
+def copy_local_buffers(source, target):
+    for name, buffer in source.named_buffers():
+        parent, _, leaf = name.rpartition('.')
+        module = target.get_submodule(parent) if parent else target
+        if leaf in module._buffers:
+            if module._buffers[leaf].shape != buffer.shape:
+                raise ValueError(f'Local buffer shape changed at SVD download: {name}')
+            module._buffers[leaf].copy_(buffer)
+        else:
+            module.register_buffer(leaf, buffer.detach().clone())
+
+
 class clientMultiGroupSVD(clientMultiGroupProj):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -36,7 +49,7 @@ class clientMultiGroupSVD(clientMultiGroupProj):
             set_rng(state)
 
     @torch.no_grad()
-    def set_parameters(self, servers, loop_round, *, fc1_svd=None, resnet_download=None, tail_download=None):
+    def set_parameters(self, servers, loop_round, *, fc1_svd=None, resnet_download=None, tail_download=None, pair=None):
         if len(servers) != self.K:
             raise ValueError('Incomplete K-model SVD download')
         from utils.cnn512_reporting import model_digest
@@ -67,21 +80,15 @@ class clientMultiGroupSVD(clientMultiGroupProj):
                 spectral_receipts.extend(spectral.decompose(model,self.rank_rate,self.args,self.id,column,loop_round))
             elif tail_scale.enabled(self.args):
                 tail_receipts.append(tail_scale.decompose(model,self.rank_rate,self.args,self.id,column,loop_round))
+            elif pair is not None:
+                model.decom_larger_model(self.rank_rate, svd_observers=pair.observers())
             else:
                 model.decom_larger_model(self.rank_rate)
             # Legacy decom_larger_model rebuilds modules but does not set this
             # flag. F and recover_larger_model rely on the ACTUAL local rate.
             model.ratio_LR = self.rank_rate
             model = model.to(self.device)  # Legacy decomposition constructors allocate new CPU modules.
-            for name, buffer in self.model_set[column].named_buffers():
-                parent, _, leaf = name.rpartition('.')
-                module = model.get_submodule(parent) if parent else model
-                if leaf in module._buffers:
-                    if module._buffers[leaf].shape != buffer.shape:
-                        raise ValueError(f'Local buffer shape changed at SVD download: {name}')
-                    module._buffers[leaf].copy_(buffer)
-                else:
-                    module.register_buffer(leaf, buffer.detach().clone())
+            copy_local_buffers(self.model_set[column], model)
             if heads.enabled(self.args):heads.finish_download(self,model,column,server,saved,loop_round)
             optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad],
                                         lr=self.learning_rate, momentum=0., weight_decay=0.)

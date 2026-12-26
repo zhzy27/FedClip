@@ -15,7 +15,9 @@ LAYERS=('conv2','fc1','fc2')
 
 def add_options(parser):
     from utils.multi_protected_tail import MODES
-    parser.add_argument('--multi_svd_aggregation',choices=['full_avg','rank_partition',*MODES],default='full_avg')
+    from utils.multi_aggregation_direction import MATCH, add_arguments
+    parser.add_argument('--multi_svd_aggregation', choices=['full_avg', 'rank_partition', MATCH, *MODES], default='full_avg')
+    add_arguments(parser)
     parser.add_argument('--multi_rank_spectrum',type=int,choices=[0,1],default=None,
         help='Read-only sampled spectrum: default ON for rank_partition, OFF for old full_avg')
     parser.add_argument('--multi_rank_spectrum_rounds',default=None,
@@ -31,7 +33,9 @@ def spectrum_enabled(args):
     return enabled(args) if value is None else bool(value)
 
 
-def reporting(args):return enabled(args) or spectrum_enabled(args)
+def reporting(args):
+    from utils.multi_aggregation_direction import matched
+    return enabled(args) or matched(args) or spectrum_enabled(args)
 
 
 def validate(args):
@@ -41,7 +45,9 @@ def validate(args):
     for key,value in dict(multi_svd_aggregation='full_avg',multi_rank_spectrum=None,multi_rank_spectrum_rounds=None,
                           multi_rank_spectrum_client_id=0).items():
         if not hasattr(args,key):setattr(args,key,value)
-    if args.multi_svd_aggregation not in ('full_avg','rank_partition',*tail.MODES):raise ValueError('Invalid multi_svd_aggregation')
+    from utils.multi_aggregation_direction import MATCH, validate as validate_pair
+    if args.multi_svd_aggregation not in ('full_avg','rank_partition',MATCH,*tail.MODES):raise ValueError('Invalid multi_svd_aggregation')
+    validate_pair(args)
     if getattr(args,'multi_rank_spectrum',None) not in (None,0,1):raise ValueError('multi_rank_spectrum must be 0/1')
     requested=getattr(args,'multi_rank_spectrum_rounds',None);cid=getattr(args,'multi_rank_spectrum_client_id',0)
     if not spectrum_enabled(args) and (requested is not None or cid!=0):raise ValueError('Spectrum rounds/client need enabled spectrum diagnostics')
@@ -73,12 +79,13 @@ def validate(args):
 def protocol(args):
     from utils.multi_resnet_svd import enabled as resnet_enabled
     from utils import multi_protected_tail as tail
+    from utils.multi_aggregation_direction import matched
 
     if tail.enabled(args):
         return tail.protocol(args)
 
     resnet = resnet_enabled(args)
-    return dict(method=getattr(args,'multi_svd_aggregation','full_avg'),
+    value = dict(method=getattr(args,'multi_svd_aggregation','full_avg'),
         factorized_layers=list(factorized_layers(args)),partition_boundaries='sorted distinct ACTUAL integer layer.rank values, independently per layer',
         factor_identity='original download-position U columns / V rows AFTER ordinary local training; never re-SVD or reorder',
         factor_weights='n_i / sum(n_j for rank_j >= partition_end); original TRAIN shard sample counts',
@@ -94,6 +101,13 @@ def protocol(args):
         block_norm='factor-POSITION partition Frobenius norm, NOT spectral energy; partitions may be nonorthogonal',
         reference=('raFLoRA, arXiv:2602.13486v1, rank-partitioned contributor normalization'
                    if resnet else 'raFLoRA, arXiv:2602.13486v1, rank-partitioned contributor normalization only; CNN adaptation, not full LoRA reproduction'))
+    if matched(args):
+        value.update(
+            scaling='B + global_alpha * (P - B); B is the largest actual download',
+            global_alpha='Frobenius norm of F-B divided by norm of P-B across all factorized layers',
+            equal_rank_fallback='all layers uniform: use original Avg; otherwise apply global alpha to every factorized layer',
+            factor_weights='contributor-normalized weights apply to source candidate P')
+    return value
 
 
 def factors(layer):
@@ -110,7 +124,7 @@ def factors(layer):
     return dict(U=u.detach(),V=v.detach(),rank=rank)
 
 
-def partition_product(entries,samples):
+def partition_product(entries, samples, *, blocks=None, weighted_blocks=None):
     """Pure ordered sum of normalized rank blocks. Never writes factor inputs."""
     import torch
     ids=[item['client_id'] for item in entries]
@@ -122,15 +136,25 @@ def partition_product(entries,samples):
         if (type(r) is not int or r<=0 or u.ndim!=2 or v.ndim!=2 or u.shape!=(shape[0],r) or v.shape!=(r,shape[1])
             or r>min(shape) or u.dtype!=dtype or v.dtype!=dtype or u.device!=device or v.device!=device
             or not torch.isfinite(u).all() or not torch.isfinite(v).all()):raise ValueError('Invalid rank-position matrix factors')
+    sample_total = sum(samples.values())
     ranks=sorted({item['rank'] for item in entries});total=torch.zeros(shape,dtype=dtype,device=device);rows=[];left=0
     with torch.no_grad():
         for right in ranks:
             tick=time.perf_counter();owners=[item for item in entries if item['rank']>=right]
             mass=sum(samples[item['client_id']] for item in owners);weights=[samples[item['client_id']]/mass for item in owners]
             block=torch.zeros_like(total)
-            for item,w in zip(owners,weights):block.add_((item['U'][:,left:right]@item['V'][left:right,:])*w)
+            weighted = torch.zeros_like(total) if weighted_blocks is not None else None
+            for item, w in zip(owners, weights):
+                product = item['U'][:, left:right] @ item['V'][left:right, :]
+                block.add_(product * w)
+                if weighted is not None:
+                    weighted.add_(product * (samples[item['client_id']] / sample_total))
+            if weighted is not None:
+                weighted_blocks.append(weighted)
             if not torch.isfinite(block).all():raise FloatingPointError('Nonfinite rank partition product')
             total.add_(block)
+            if blocks is not None:
+                blocks.append(block)
             rows.append(dict(partition_start=left,partition_end=right,contributor_ids=[p['client_id'] for p in owners],
                 contributor_count=len(owners),contributor_train_samples=[samples[p['client_id']] for p in owners],
                 contributor_train_samples_total=mass,normalized_weights=weights,weight_sum=math.fsum(weights),
@@ -180,7 +204,7 @@ def initialize(server):
     if reporting(server.args):server.rank_partition_records=[];server.rank_spectrum_records=[];server.rank_aggregation_records=[]
 
 
-def aggregate(server):
+def aggregate(server, *, average=None, prepared=None):
     import torch
     from utils.group_projection import aggregate_group_updates
     from utils.multi_resnet_svd import enabled as resnet_enabled
@@ -194,7 +218,9 @@ def aggregate(server):
         for cid in order:yield cid,fractions[cid],server.clients[cid].full_upload_parameters(0,server.device)
     with torch.no_grad(),protected_rng([mother]+[c.model_set[0] for c in server.clients]):
         # Keep the legacy baseline arithmetic for biases/other weights and exact uniform-rank fallback.
-        result,metrics,rows,matrices=aggregate_group_updates(params,uploads,fractions,list(range(server.num_clients)),'group_avg_only')
+        result, metrics, rows, matrices = (aggregate_group_updates(
+            params, uploads, fractions, list(range(server.num_clients)), 'group_avg_only') if average is None else average)
+        mode = getattr(server.args, 'multi_svd_aggregation', 'rank_partition')
         legacy_weights={row['client_id']:row['aggregation_weight'] for row in rows}
         names={id(p):n for n,p in mother.named_parameters()};replaced=[]
         for name in factorized_layers(server.args):
@@ -209,18 +235,21 @@ def aggregate(server):
                     normalized_weights=[legacy_weights[i] for i in order],weight_sum=math.fsum(legacy_weights[i] for i in order),
                     factor_position_block_frobenius_norm=float(result[key].double().norm()),partition_seconds=0.)]
             else:
-                product,block_rows=partition_product(entries,weights)
+                product, block_rows = (partition_product(entries, weights) if prepared is None else prepared[name])
                 weight=matrix_to_weight(product,server.clients[order[0]].model_set[0].get_submodule(name)).to(result[key])
                 if weight.shape!=result[key].shape:raise ValueError('Original convolution recovery layout/schema mismatch')
                 result[key]=weight
             replaced.append(key)
             server.rank_partition_records.extend(dict(loop_round=server.loop_round,completed_train_count=server.loop_round+1,
                 layer=name,canonical_weight_name=key,actual_client_ranks={str(p['client_id']):p['rank'] for p in entries},
-                server_aggregation='rank_partition',uniform_rank_legacy_fallback=uniform,**row) for row in block_rows)
+                server_aggregation=mode,uniform_rank_legacy_fallback=uniform,**row) for row in block_rows)
+            if uniform and prepared is not None:
+                product = prepared[name][0]
+                result[key] = matrix_to_weight(product, server.clients[order[0]].model_set[0].get_submodule(name)).to(result[key])
         for name,p in mother.named_parameters():p.copy_(result[name])
     if str(server.device).startswith('cuda'):torch.cuda.synchronize(server.device)
     elapsed=time.perf_counter()-start;timing=dict(loop_round=server.loop_round,completed_train_count=server.loop_round+1,model_id=0,
-        phase='grouped',aggregation_mode='rank_partition',aggregation_seconds=elapsed)
+        phase='grouped',aggregation_mode=mode,aggregation_seconds=elapsed)
     server.uploaded_ids=order;server.rank_aggregation_records.append(dict(**timing,partitioned_weights=replaced))
     matrices.update(factor_weighting='rank-dependent contributor-normalized; not the scalar weights for nonfactorized parameters',
         reference_diagnostic_scope='legacy full-upload sample-average delta only; NOT the new partition aggregate',

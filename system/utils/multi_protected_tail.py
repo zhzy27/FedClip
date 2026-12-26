@@ -273,7 +273,7 @@ def previous_fill(average, triplet, ranks, samples, *, registered=None):
 
 
 @torch.no_grad()
-def aggregate(server):
+def aggregate(server, *, average_result=None, prepared=None):
     download = server.tail_download
     mother = server.global_model_set[0]
     if download is None or download.mother is not mother or download.loop != server.loop_round or server.K != 1:
@@ -315,7 +315,8 @@ def aggregate(server):
         for key in ('target_group_ids', 'aggregation_order'):
             matrices[key] = [order[i] for i in matrices[key]]
     else:
-        result, metrics, weights, matrices = aggregate_group_updates(params, uploads, fractions, ids, 'group_avg_only')
+        result, metrics, weights, matrices = (aggregate_group_updates(params, uploads, fractions, ids, 'group_avg_only')
+                                               if average_result is None else average_result)
     names = {id(param): name for name, param in params.items()}
     next_slots = {}
     layer_rows, segments = [], []
@@ -349,7 +350,8 @@ def aggregate(server):
                 u, s, vh = slots
                 result[key] = matrix_weight((u*s)@vh, layer)
             else:
-                updated, rows = previous_fill(average, download.slots[name], ranks, samples, registered=registered)
+                updated, rows = (previous_fill(average, download.slots[name], ranks, samples, registered=registered)
+                                 if prepared is None else prepared[name])
                 result[key] = matrix_weight(updated, layer)
         if not torch.isfinite(result[key]).all():
             raise FloatingPointError(f'Nonfinite tail aggregation result for {name}')

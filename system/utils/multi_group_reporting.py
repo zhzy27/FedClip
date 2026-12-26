@@ -351,6 +351,8 @@ def write_multi_manifest(server, path=None):
             clustering_execution='fixed registration, sampled Avg')
         values['budget']['scope'] = 'per selected client per global round'
         values['participation']['registered_layer_ranks'] = server.registered_layer_ranks
+    if hasattr(server, 'aggregation_pair'):
+        values['aggregation_pair'] = server.aggregation_pair.manifest()
     write_json(path or Path(server.report_dir())/'manifest.json', values)
     return values
 
@@ -429,6 +431,8 @@ def save_multi_reports(server):
             prototype_client_directions=server.proto_direction_records,prototype_capacity_directions=server.proto_capacity_records,
             prototype_collection=server.proto_collection_records,prototype_uploads=server.proto_upload_records,
             prototype_rounds=server.proto_round_records)
+    if hasattr(server, 'aggregation_pair'):
+        tables.update(server.aggregation_pair.tables)
     for name, rows in tables.items():
         _csv(root/f'{name}.csv', rows)
         write_json(root/f'{name}.json', rows)

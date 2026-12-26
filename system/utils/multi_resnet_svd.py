@@ -135,7 +135,8 @@ def model_spec(args, rate):
     kwargs = dict(features=list(arch.channels), num_classes=args.num_classes, ratio_LR=rate,
                   norm_layer='layer_norm', has_norm=True, bn_block_num=4)
     if arch.accepts_input_size:
-        kwargs['input_size'] = 32
+        from common.image_specs import IMAGE_SPECS
+        kwargs['input_size'] = IMAGE_SPECS[getattr(args, 'dataset', 'Cifar100')].input_size
     return dict(model_class=f'{arch.model_type.__module__}.{arch.model_type.__name__}', model_kwargs=kwargs)
 
 

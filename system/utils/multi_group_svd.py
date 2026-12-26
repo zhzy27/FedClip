@@ -36,6 +36,14 @@ def k1_cnn_image_spec(args):
     return None
 
 
+def k1_image_spec(args):
+    if (resnet.enabled(args) and args.model_family == resnet.FAMILY
+            and args.algorithm == 'FedMultiGroupProj' and args.num_server_models == 1
+            and args.dataset in ('TinyImagenet', 'Cifar100')):
+        return IMAGE_SPECS[args.dataset]
+    return k1_cnn_image_spec(args)
+
+
 def hyper_model(args):
     return enabled(args) or bool(getattr(args,'multi_avg_proto_ablation',False))
 
@@ -276,12 +284,19 @@ def client_payload(client, column, **metadata):
             prototype_training_source_completed_train_count=receipt['source_completed_train_count'] if active else None,
             prototype_training_library_sha256=receipt['sha256'] if active else None,
             prototype_statistics_source_completed_train_count=client.download_round+1 if post_uses_bank(client.args) else None)
+    untrained = hasattr(client, 'last_trained_round') and client.last_trained_round is None
+    if hasattr(client, 'last_trained_round'):
+        metadata.update(last_trained_round=client.last_trained_round,
+                        evaluation_source='initial_untrained' if untrained else 'latest_post_local')
+        if untrained and 'single_avg_prototype_usage' in metadata:
+            metadata['single_avg_prototype_usage']['training_loop_round'] = None
     return dict(metadata, **model_spec(client.args, client.rank_rate, model), model_family=client.args.model_family,
         state_dict=model.state_dict(), capacity=client.capacity_metadata[column], client_id=client.id,
-        model_id=column, role='ordinary_post_local_low_rank', completed_train_count=client.download_round+1,
+        model_id=column, role='initial_untrained_low_rank' if untrained else 'ordinary_post_local_low_rank',
+        completed_train_count=0 if untrained else client.download_round+1,
         loop_round=client.download_round,
         svd_initialization=initialization_protocol(client.args),
-        optimizer=client.optimizer_set[column].state_dict(),
+        optimizer=None if untrained else client.optimizer_set[column].state_dict(),
         state_schema={n: list(p.shape) for n, p in model.state_dict().items()},
         prediction_checkpoint=True, buffers_rule='client_local_not_aggregated')
 
@@ -320,6 +335,9 @@ def save_models(server):
     common = dict(initial_parameter_sha256=server.initial_hash,
         recovered_parameter_schema=server.initial_schema, group_fingerprint=server.group_payload['group_fingerprint'],
         capacity_protocol=multi_heads.capacity_metadata(server.args), grouping_protocol=server.group_protocol)
+    if getattr(server, 'partial_join', False):
+        from utils.multi_participation import snapshot
+        common.update(participation=snapshot(server), export_round=server.loop_round+1)
     if multi_heads.enabled(server.args):common['multi_head_policy']=server.multi_head_policy
     from utils.multi_group_kd_options import requested,protocol
     if requested(server.args):common['online_kd']=protocol(server.args)

@@ -544,7 +544,9 @@ def train(client,column=0,*,multicolumn=False):
                 squared=svd.distance_squared(left,right);row[key+'_squared_norm']=squared;row[key+'_norm']=squared**.5
         client.download_starts[column]=None
         row.update(capacity_level=client.capacity_level,rank_rate=client.rank_rate,recovered_parameter_count=sum(p.numel() for p in full.values()))
-        torch.save(svd.client_payload(client,column),Path(client.save_folder_name)/f'Client_{client.id}_model_{column}.pt')
+        # Partial runs export the latest prediction once at the end, including never-drawn clients.
+        if getattr(args, 'join_ratio', 1.) == 1.:
+            torch.save(svd.client_payload(client,column),Path(client.save_folder_name)/f'Client_{client.id}_model_{column}.pt')
         row['upload_recovery_checkpoint_seconds']=time.perf_counter()-tick
     else:row.update(rank_rate=1.,recovered_parameter_count=sum(p.numel() for p in model.parameters()))
     if multicolumn:return row,packet

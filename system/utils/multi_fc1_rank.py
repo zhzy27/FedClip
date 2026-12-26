@@ -60,6 +60,7 @@ def uses_local_schedule(args):
 
 
 def validate(args):
+    from utils.multi_participation import validate_participation
     layers = factorized_layers(args)
     mode = getattr(args, 'multi_fc1_local_mode', 'full')
     spectral = getattr(args, 'multi_svd_spectral_mode', 'none')
@@ -90,9 +91,10 @@ def validate(args):
         raise ValueError('coverage_reorder requires --multi_svd_factorized_layers fc1')
     if not uses_local_schedule(args):
         return
+    validate_participation(args)
     aggregation = getattr(args, 'multi_svd_aggregation', 'full_avg')
     if (args.algorithm != 'FedMultiGroupProj' or not getattr(args, 'multi_avg_proto_ablation', False)
-            or not args.multi_svd or args.num_server_models != 1 or args.join_ratio != 1.
+            or not args.multi_svd or args.num_server_models != 1
             or args.multi_group_mode != 'group_avg_only' or args.target_head_mode != 'shared'
             or args.target_local_schedule != 'joint' or getattr(args, 'multi_no_pre_eval', False)
             or getattr(args, 'multi_last_epoch_protocol', False) or getattr(args, 'multi_head_mode', 'shared') != 'shared'

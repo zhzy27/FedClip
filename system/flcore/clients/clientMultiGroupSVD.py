@@ -18,6 +18,24 @@ class clientMultiGroupSVD(clientMultiGroupProj):
         self.full_uploads, self.download_starts, self.capacity_metadata = [], [], []
 
     @torch.no_grad()
+    def initialize_untrained(self, download):
+        """Initial prediction only, without a download receipt, optimizer or upload."""
+        from common.experiment import rng_state, set_rng
+        if download.loop != 0 or self.download_round is not None or self.id in download.selected:
+            raise RuntimeError('Initial prediction only applies to unselected R1 clients')
+        state = rng_state()
+        try:
+            model = copy.deepcopy(download.mother)
+            model.decom_larger_model(self.rank_rate, svd_providers=download.providers)
+            model.ratio_LR = self.rank_rate
+            self.model = model.to(self.device)
+            self.model_set, self.optimizer_set = [self.model], []
+            self.capacity_metadata = [dict(capacity_level=self.capacity_level,
+                **model_capacity(self.model, dict(download.mother.named_parameters())))]
+        finally:
+            set_rng(state)
+
+    @torch.no_grad()
     def set_parameters(self, servers, loop_round, *, fc1_svd=None, resnet_download=None, tail_download=None):
         if len(servers) != self.K:
             raise ValueError('Incomplete K-model SVD download')

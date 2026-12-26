@@ -6,6 +6,7 @@ import time
 
 import torch
 
+from utils.multi_participation import partial as partial_join
 from utils.group_projection import aggregate_group_updates
 from utils.matrix_tail_compensation import matrix_weight, weight_matrix
 from utils import multi_resnet_svd as resnet
@@ -49,6 +50,10 @@ def protocol(args):
             SEQUENTIAL: 'full-upload subgroup Avg per segment; project out both earlier selected subspaces',
             FILL: 'add each actually downloaded SVD slot weighted by the sample mass of clients missing that slot',
         }[mode])
+    if partial_join(args):
+        value.update(other_parameters='selected clients only, sample-weighted Avg',
+                     bounds='registered ranks through registered maximum, contributions from selected clients',
+                     uniform_rank_fallback='Avg only if every selected client owns the registered maximum')
     if mode in PROTECTED:
         value['tail_rank_threshold'] = ('unprojected source Frobenius norm * '
                                         'max(upload epsilon, Avg prefix epsilon, max(matrix shape) * FP64 epsilon)')
@@ -58,6 +63,8 @@ def protocol(args):
 def initialize(server):
     server.tail_download = None
     server.tail_ordered = None
+    if partial_join(server.args):
+        server.registered_layer_ranks = {}
     server.tail_layers, server.tail_segments, server.tail_downloads = [], [], []
 
 
@@ -78,6 +85,15 @@ class Download:
         self.slots = {}
         self.records = {}
         self.ranks = {}
+        self.selected = None
+        if partial_join(server.args):
+            self.selected = [c.id for c in server.selected_clients]
+            self.counts = {r['client_id']: r['count'] for r in server.data_manifest['files'] if r['split'] == 'train'}
+            if (len(self.selected) != server.num_join_clients or len(set(self.selected)) != len(self.selected)
+                    or any(c.id not in self.counts or c is not server.clients[c.id] or
+                           c.train_samples != self.counts[c.id] or c.train_samples <= 0
+                           for c in server.selected_clients)):
+                raise RuntimeError('Invalid partial draw or training shard counts')
         self.ordered = {}
         if self.loop and self.mode in PROTECTED:
             latest = server.tail_ordered
@@ -110,6 +126,13 @@ class Download:
             if self.loop and self.mode in PROTECTED and ((len(set(ranks.values())) > 1) != (name in self.ordered)):
                 raise RuntimeError(f'Ordered factor availability does not match the actual rank tiers of {name}')
             self.ranks[name] = ranks
+            if self.selected is not None:
+                if self.loop == 0:
+                    server.registered_layer_ranks[name] = ranks.copy()
+                elif ranks != server.registered_layer_ranks[name]:
+                    raise RuntimeError(f'Client capacities changed after registration for {name}')
+                self.records[name].update(selected_ids=self.selected, registered_max_rank=max(ranks.values()),
+                                          selected_max_rank=max(ranks[i] for i in self.selected))
             server.tail_downloads.append(dict(self.records[name], actual_client_ranks=ranks, round_download_seconds=elapsed))
 
     def release(self):
@@ -218,9 +241,18 @@ def protected_slots(average, entries, samples, mode, read_matrix=None):
 
 
 @torch.no_grad()
-def previous_fill(average, triplet, ranks, samples):
-    tiers = sorted(set(ranks.values()))
-    if len(tiers) == 1:
+def previous_fill(average, triplet, ranks, samples, *, registered=None):
+    """Weight missing download slots by sample mass, up to the registered maximum."""
+    if not ranks or ranks.keys() != samples.keys() or any(n <= 0 for n in samples.values()):
+        raise ValueError('Missing participants or invalid sample counts')
+    log_all_segments = registered is not None
+    if registered is None:
+        registered = ranks
+    if any(registered.get(i) != rank for i, rank in ranks.items()):
+        raise ValueError('Selected ranks differ from registration')
+    tiers = sorted(set(registered.values()))
+    no_fill = min(ranks.values()) == tiers[-1]
+    if no_fill and not log_all_segments:
         return average, []
     u, s, vh = triplet
     maximum = tiers[-1]
@@ -235,6 +267,8 @@ def previous_fill(average, triplet, ranks, samples):
         coefficient[low:high] = missing/total
         rows.append(dict(segment_start=low, segment_end=high, svd_calls=0, fill_sample_mass=missing/total,
             effective_rank=int((s[low:high] > 0).sum()), missing_slots=0, **owners))
+    if no_fill:
+        return average, rows
     return average+(u[:, :maximum]*(s[:maximum]*coefficient))@vh[:maximum], rows
 
 
@@ -246,13 +280,21 @@ def aggregate(server):
         raise RuntimeError('Tail aggregation requires the current round download, before replacing the mother')
     order = [c.id for c in server.selected_clients]
     ids = list(range(server.num_clients))
-    if (server.groups != [ids] or sorted(order) != ids or any(
+    subset = getattr(download, 'selected', None) is not None
+    if subset:
+        if (download.mode != FILL or order != download.selected or server.groups != [ids]
+                or any(c is not server.clients[c.id] or c.download_round != download.loop
+                       or c.upload_round != download.loop or c.train_samples != download.counts[c.id]
+                       or len(c.full_uploads) != 1 or c.full_uploads[0] is None
+                       for c in server.selected_clients)):
+            raise RuntimeError('Partial fill requires fresh uploads from exactly the selected clients')
+    elif (server.groups != [ids] or sorted(order) != ids or any(
             c.download_round != download.loop or c.upload_round != download.loop for c in server.clients)):
         raise RuntimeError('Tail aggregation requires complete fresh K1 uploads')
     start = time.perf_counter()
     mode = download.mode
     params = dict(mother.named_parameters())
-    samples = {c.id: c.train_samples for c in server.clients}
+    samples = {c.id: c.train_samples for c in (server.selected_clients if subset else server.clients)}
     total = sum(samples.values())
     fractions = {cid: n/total for cid, n in samples.items()}
 
@@ -260,23 +302,42 @@ def aggregate(server):
         for cid in order:
             yield cid, fractions[cid], server.clients[cid].full_upload_parameters(0, server.device)
 
-    result, metrics, weights, matrices = aggregate_group_updates(params, uploads, fractions, ids, 'group_avg_only')
+    if subset:
+        # The existing kernel requires contiguous IDs. Its local index is the draw position.
+        def indexed_uploads():
+            for index, (_, fraction, post) in enumerate(uploads()):
+                yield index, fraction, post
+
+        result, metrics, weights, matrices = aggregate_group_updates(
+            params, indexed_uploads, {i: fractions[cid] for i, cid in enumerate(order)}, list(range(len(order))), 'group_avg_only')
+        for row in weights:
+            row['client_id'] = order[row['client_id']]
+        for key in ('target_group_ids', 'aggregation_order'):
+            matrices[key] = [order[i] for i in matrices[key]]
+    else:
+        result, metrics, weights, matrices = aggregate_group_updates(params, uploads, fractions, ids, 'group_avg_only')
     names = {id(param): name for name, param in params.items()}
     next_slots = {}
     layer_rows, segments = [], []
     common = dict(loop_round=download.loop, completed_train_count=download.loop+1, server_aggregation=mode)
+    if subset:
+        common.update(selected_ids=order, selected_sample_weights=fractions, selected_train_samples=total)
     for name in download.layers:
         tick = time.perf_counter()
         layer = mother.get_submodule(name)
         key = names[id(layer.weight)]
         local_layers = {cid: server.clients[cid].model_set[0].get_submodule(name) for cid in order}
         ranks = {cid: local.rank for cid, local in local_layers.items()}
-        if ranks != download.ranks[name]:
+        registered = download.ranks[name]
+        if ranks != {cid: registered[cid] for cid in order}:
             raise RuntimeError(f'Local ranks for {name} changed since download')
         average = weight_matrix(result[key], layer)
-        uniform = len(set(ranks.values())) == 1
+        uniform = min(ranks.values()) == max(registered.values())
+        layer_info = dict(common, layer=name)
+        if subset:
+            layer_info.update(registered_max_rank=max(registered.values()), selected_max_rank=max(ranks.values()))
         rows = []
-        if not uniform:
+        if not uniform or subset:
             if mode in PROTECTED:
                 entries = [dict(client_id=cid, **factors(local)) for cid, local in local_layers.items()]
                 def read_matrix(cid):
@@ -288,14 +349,14 @@ def aggregate(server):
                 u, s, vh = slots
                 result[key] = matrix_weight((u*s)@vh, layer)
             else:
-                updated, rows = previous_fill(average, download.slots[name], ranks, samples)
+                updated, rows = previous_fill(average, download.slots[name], ranks, samples, registered=registered)
                 result[key] = matrix_weight(updated, layer)
         if not torch.isfinite(result[key]).all():
             raise FloatingPointError(f'Nonfinite tail aggregation result for {name}')
-        layer_rows.append(dict(common, layer=name, matrix_shape=list(average.shape), uniform_rank_legacy_fallback=uniform,
+        layer_rows.append(dict(layer_info, matrix_shape=list(average.shape), uniform_rank_legacy_fallback=uniform,
             aggregation_svd_calls=sum(row['svd_calls'] for row in rows), actual_client_ranks=ranks,
             aggregation_seconds=time.perf_counter()-tick))
-        segments.extend(dict(common, layer=name, **row) for row in rows)
+        segments.extend(dict(layer_info, **row) for row in rows)
     for name, param in params.items():
         param.copy_(result[name])
     if mode in PROTECTED:

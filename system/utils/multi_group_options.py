@@ -57,6 +57,7 @@ def group_sizes(value, n, k):
 
 
 def validate_multi_group(args):
+    from utils.multi_participation import validate_participation
     from utils import multi_resnet_svd as resnet
     if args.algorithm == 'FedMultiGroupProj' and resnet.enabled(args):
         args.multi_avg_proto_ablation = True
@@ -70,7 +71,7 @@ def validate_multi_group(args):
         raise ValueError('legacy_global requires the FedMultiGroupProj K1 multi_avg_proto_ablation path')
     from utils.multi_group_head import validate as validate_heads
     validate_heads(args)
-    from utils.multi_group_svd import validate_svd, enabled, k1_cnn_image_spec
+    from utils.multi_group_svd import validate_svd, enabled, k1_image_spec
     from utils.multi_group_kd_options import validate_kd
     from utils.multi_group_proto_options import validate_proto
     validate_proto(args)
@@ -134,7 +135,7 @@ def validate_multi_group(args):
         raise ValueError('Publish or reuse a group file, not both in one run')
     expected_model = args.model_family if resnet.enabled(args) else (
         'Decom_CNN-5-512' if enabled(args) or getattr(args,'multi_avg_proto_ablation',False) else 'CNN-512')
-    image_spec = k1_cnn_image_spec(args)
+    image_spec = k1_image_spec(args)
     if image_spec is not None:
         if args.num_classes != image_spec.num_classes:
             raise ValueError(f'{args.dataset} requires -ncl {image_spec.num_classes}')
@@ -159,7 +160,8 @@ def validate_multi_group(args):
                  'auto_break', 'learning_rate_decay', 'time_select', 'few_shot', 'resume', 'models_folder_name',
                  'target_prox_mu', 'meta_c0_split', 'meta_collect_snapshots', 'meta_weight_file',
                  'meta_snapshot_dir', 'head_diag_collect', 'head_diag_dir']
-    if args.join_ratio != 1 or any(getattr(args, key, False) for key in forbidden):
+    validate_participation(args)
+    if any(getattr(args, key, False) for key in forbidden):
         raise ValueError('Multi-group requires fresh full participation and CE-only training; drop/slow/resume/decay/F/Prox/meta/diagnostics unsupported')
     if not enabled(args) and args.is_regular:
         raise ValueError('Original full-model multi-group remains CE only; F is supported only by --multi_svd')
@@ -186,7 +188,7 @@ def validate_multi_group(args):
         raise ValueError('K=1 contains all clients: positive outside mass has no outside members; use beta=1')
     if not hasattr(args, 'multi_requested_config'):
         args.multi_requested_config = {key: getattr(args, key, None) for key in
-            ('num_clients', 'num_server_models', 'seed', 'multi_group_sizes', 'multi_group_weight', 'group_softmax_tau',
+            ('num_clients', 'join_ratio', 'num_server_models', 'seed', 'multi_group_sizes', 'multi_group_weight', 'group_softmax_tau',
              'local_grad_clip', 'batch_size', 'local_epochs', 'local_learning_rate', 'global_rounds', 'eval_gap',
              'control_test_batch_size', 'data_formats', 'data_expected_partition', 'multi_group_mode', 'multi_group_file',
              'multi_cluster_seed', 'multi_cluster_restarts', 'multi_cluster_iterations', 'multi_no_pre_eval', 'control_eval_scope',
@@ -250,10 +252,12 @@ def multi_preview(args):
     from common.experiment import environment
     from utils.multi_clip_alignment import cache_for_dataset
     from utils.multi_group_protocol import grouping_protocol
-    from utils.multi_group_svd import k1_cnn_image_spec
-    data = audit_image_clients(args, k1_cnn_image_spec(args))
+    from utils.multi_group_svd import k1_image_spec
+    data = audit_image_clients(args, k1_image_spec(args))
     anchors = cache_for_dataset(args, data)[1] if getattr(args, 'multi_clip_mse_lambda', 0.) else None
+    from utils.multi_participation import plan
     return dict(training_started=False, algorithm=args.algorithm, requested=args.multi_requested_config,
+                participation=plan(args),
                 grouping_protocol=grouping_protocol(args), planned_warmup_rounds=args.multi_warmup_rounds,
                 planned_grouped_rounds=args.global_rounds+1-args.multi_warmup_rounds,
                 effective=vars(args), data=data, clip_alignment=anchors, environment=environment(),

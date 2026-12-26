@@ -23,6 +23,7 @@ from utils import multi_cnn_tail_protect as cnn_tail_protect
 from utils import multi_cnn_epoch_eval as cnn_epoch
 from utils import multi_cnn_local_strategy as cnn_local
 from utils import multi_resnet_svd as resnet
+from utils import multi_participation as participation
 
 
 def _weighted(rows):
@@ -31,6 +32,8 @@ def _weighted(rows):
 
 
 def record_evaluation(server, before, after):
+    if getattr(server, 'partial_join', False):
+        return participation.record(server, before, after, _weighted)
     loop, k, n = server.loop_round, server.K, server.num_clients
     def index(records):
         lookup = {(r['client_id'], r['model_id']): r for r in records}
@@ -155,7 +158,11 @@ def _csv(path, rows):
 
 def primary_summary(server):
     result = summarize_evaluations(server.primary_records, value_key='post_local_accuracy', unit='fraction',
-        evaluation_object=('all_clients_ordinary_post_local_Avg_proto_ablation' if avg_proto.enabled(server.args) else 'all_clients_fixed_membership_ordinary_post_local'))
+        evaluation_object=(participation.METRIC if getattr(server, 'partial_join', False) else
+            'all_clients_ordinary_post_local_Avg_proto_ablation' if avg_proto.enabled(server.args)
+            else 'all_clients_fixed_membership_ordinary_post_local'))
+    if getattr(server, 'partial_join', False):
+        result['peak_includes_local_warmup'] = True
     result.update(member_ids=list(range(server.num_clients)), weighted_by='test_samples',
         evaluation_loop_rounds=[p['loop_round'] for p in server.primary_records],
         evaluation_completed_train_counts=[p['completed_train_count'] for p in server.primary_records],
@@ -334,6 +341,16 @@ def write_multi_manifest(server, path=None):
     if hasattr(server, 'clip_alignment'):
         values['clip_alignment'] = server.clip_alignment
         values['objective'] = 'CE + configured original low-rank F + CLIP text MSE * multi_clip_mse_lambda'
+    if getattr(server, 'partial_join', False):
+        values.update(participation=dict(participation.plan(server.args),
+            evaluation_source=participation.METRIC, rounds=[
+                {k:r[k] for k in ('completed_train_count', 'selected_ids', 'last_trained_rounds')}
+                for r in server.round_records]),
+            deployment='Latest local model at export, including S0 capacity prefixes for never-selected clients',
+            prediction_storage='Client_i_model_0.pt with last_trained_round or null',
+            clustering_execution='fixed registration, sampled Avg')
+        values['budget']['scope'] = 'per selected client per global round'
+        values['participation']['registered_layer_ranks'] = server.registered_layer_ranks
     write_json(path or Path(server.report_dir())/'manifest.json', values)
     return values
 
@@ -429,7 +446,9 @@ def save_multi_reports(server):
         extra['groups'][str(column)] = summarize_evaluations(rows, value_key='post_local_accuracy', unit='fraction', evaluation_object=f'group_{column}')
     for cid in range(server.num_clients):
         rows = [p for p in server.endpoint_records if p['client_id']==cid and p['stage']=='post' and p['selected_by_membership']]
-        extra['clients'][str(cid)] = summarize_evaluations(rows, value_key='accuracy', unit='fraction', evaluation_object=f'client_{cid}_assigned_post_local')
+        source = 'latest_local' if getattr(server, 'partial_join', False) else 'assigned_post_local'
+        extra['clients'][str(cid)] = summarize_evaluations(rows, value_key='accuracy', unit='fraction',
+            evaluation_object=f'client_{cid}_{source}')
     if svd.enabled(server.args):
         extra['capacities'] = {}
         for level in range(len(server.args.multi_svd_effective_ratios)):
@@ -482,6 +501,9 @@ def save_multi_reports(server):
             hf.attrs['svd_initialization_json']=json.dumps(svd.initialization_protocol(server.args))
             hf.attrs['primary_metric']='all_clients_ordinary_post_local_Avg_proto_ablation'
         elif proto_requested(server.args):hf.attrs['class_prototype_protocol_json']=json.dumps(proto_protocol(server.args))
+        if getattr(server, 'partial_join', False):
+            hf.attrs['primary_metric'] = participation.METRIC
+            hf.attrs['participation_rate'] = server.num_join_clients/server.num_clients
         hf.create_dataset('rs_test_acc', data=[r['post_local_accuracy'] for r in server.primary_records])
         for name in ('loop_round', 'completed_train_count', 'correct', 'test_samples', 'post_local_accuracy'):
             hf.create_dataset('primary/'+name, data=[p[name] for p in server.primary_records])

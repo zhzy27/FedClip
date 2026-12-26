@@ -44,7 +44,7 @@ def add_arguments(parser):
 
 def validate(args):
     from utils.multi_resnet_svd import enabled as resnet_enabled
-    from utils.multi_group_svd import k1_cnn_image_spec
+    from utils.multi_group_svd import k1_image_spec
 
     coefficient = getattr(args, 'multi_clip_mse_lambda', 0.)
     if not math.isfinite(coefficient) or coefficient < 0:
@@ -53,7 +53,7 @@ def validate(args):
         return
     legacy_model = (args.dataset == 'Cifar100' and args.num_classes == 100
                     and (args.model_family == 'Decom_CNN-5-512' or resnet_enabled(args)))
-    spec = k1_cnn_image_spec(args)
+    spec = k1_image_spec(args)
     if (args.algorithm != 'FedMultiGroupProj' or not getattr(args, 'multi_avg_proto_ablation', False)
             or args.num_server_models != 1
             or not (legacy_model or (spec is not None and args.num_classes == spec.num_classes))):
@@ -183,6 +183,8 @@ def cache_for_dataset(args, data):
     legacy = receipt['cache_sha256'] == METADATA_FREE_CACHE_SHA256.get(args.dataset)
     historical = legacy and args.dataset == 'Cifar100'
     if historical:
+        if getattr(args, 'join_ratio', 1.) != 1.:
+            raise ValueError('Partial participation requires the corrected CIFAR-100 fine-label cache')
         if expected_hash != CIFAR100_STANDARD_MAPPING_SHA256:
             raise ValueError(f'Historical CIFAR-100 CLIP cache requires standard CIFAR-100 labels; differs from {source}')
         cache_source = 'historical get_clip_text_encoder.DATASET_CLASSES[cifar100] row order'

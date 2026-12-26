@@ -35,6 +35,7 @@ def reporting(args):return enabled(args) or spectrum_enabled(args)
 
 
 def validate(args):
+    from utils.multi_participation import validate_participation
     from utils import multi_protected_tail as tail
 
     for key,value in dict(multi_svd_aggregation='full_avg',multi_rank_spectrum=None,multi_rank_spectrum_rounds=None,
@@ -45,9 +46,10 @@ def validate(args):
     requested=getattr(args,'multi_rank_spectrum_rounds',None);cid=getattr(args,'multi_rank_spectrum_client_id',0)
     if not spectrum_enabled(args) and (requested is not None or cid!=0):raise ValueError('Spectrum rounds/client need enabled spectrum diagnostics')
     if not (reporting(args) or tail.enabled(args)):return
+    validate_participation(args)
     if (getattr(args,'algorithm','')!='FedMultiGroupProj' or not getattr(args,'multi_avg_proto_ablation',False)
         or not getattr(args,'multi_svd',False) or args.num_server_models!=1 or args.multi_group_mode!='group_avg_only'
-        or args.target_head_mode!='shared' or args.target_local_schedule!='joint' or args.join_ratio!=1.
+        or args.target_head_mode!='shared' or args.target_local_schedule!='joint'
         or getattr(args,'multi_last_epoch_protocol',False) or getattr(args,'multi_head_mode','shared')!='shared'):
         raise ValueError('Rank aggregation/spectrum requires full-participation K1 multi_avg_proto_ablation + multi_svd + group_avg_only, shared/joint')
     tail.validate(args)

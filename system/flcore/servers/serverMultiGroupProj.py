@@ -33,6 +33,7 @@ from utils import multi_cnn_epoch_eval as cnn_epoch
 from utils import multi_cnn_local_strategy as cnn_local
 from utils import multi_resnet_svd as resnet
 from utils import multi_clip_alignment as clip_alignment
+from utils import multi_participation as participation
 
 
 class FedMultiGroupProj(Server):
@@ -50,7 +51,7 @@ class FedMultiGroupProj(Server):
         validate_spectral(args)
         super().__init__(args, times)
         self.K = args.num_server_models
-        self.data_manifest = audit_image_clients(args, svd.k1_cnn_image_spec(args))
+        self.data_manifest = audit_image_clients(args, svd.k1_image_spec(args))
         self.args.control_effective_config['actual_data_alpha'] = self.data_manifest['actual_alpha']
         write_json(Path(self.report_dir())/'data_manifest.json', self.data_manifest)
         (Path(self.report_dir())/'data_config.json').write_bytes(Path(self.data_manifest['config_path']).read_bytes())
@@ -79,6 +80,11 @@ class FedMultiGroupProj(Server):
         # Validation here never activates membership or skips warmup.
         if not post_proto.enabled(args) and args.multi_group_file and (Path(args.multi_group_file).exists() or not args.multi_group_wait_seconds):
             read_group_file(args.multi_group_file, validate=lambda p: validate_group_file(p, self.context))
+        self.partial_join = participation.partial(args)
+        if self.partial_join:
+            self.latest_tests = {}
+            for client in self.clients:
+                client.last_trained_round = None
         self.training_records, self.primary_records, self.endpoint_records = [], [], []
         if cnn_prefix.enabled(args):
             self.cnn_prefix_evaluations = []
@@ -240,7 +246,8 @@ class FedMultiGroupProj(Server):
             resnet_download = (resnet.Download(resnet.factorized_layers(self.args), tail_download=tail_download)
                                if resnet.enabled(self.args) else None)
             download_started = time.perf_counter()
-            for client in self.clients:
+            recipients = self.selected_clients if self.partial_join else self.clients
+            for client in recipients:
                 if heads.enabled(self.args):heads.bind_roles(client,self)
                 if resnet_download is not None:
                     client.set_parameters(self.global_model_set, loop, resnet_download=resnet_download)
@@ -254,6 +261,10 @@ class FedMultiGroupProj(Server):
                 if requested(self.args):
                     from utils.multi_group_kd import bind_assignment
                     bind_assignment(client,self)
+            if self.partial_join and loop == 0:
+                for client in self.clients:
+                    if client.id not in tail_download.selected:
+                        client.initialize_untrained(tail_download)
             if fc1_download is not None:
                 fc1_download.triplet = None
             if tail_download is not None:
@@ -288,9 +299,12 @@ class FedMultiGroupProj(Server):
                     clients={str(c.id): c.capacity_metadata for c in self.clients}))
             evaluated = evaluation_due(self.args, loop)
             epoch_enabled = cnn_epoch.selected(self.args, loop)
-            before = cnn_epoch.observe(self, 'pre', evaluated and not self.args.multi_no_pre_eval, epoch_enabled)
+            before = (participation.observe(self, 'pre') if self.partial_join else
+                      cnn_epoch.observe(self, 'pre', evaluated and not self.args.multi_no_pre_eval, epoch_enabled))
             for client in self.selected_clients:
                 client.train()
+                if self.partial_join:
+                    client.last_trained_round = loop+1
                 self.training_records.extend(dict(loop_round=loop, completed_train_count=loop+1, phase=phase, **r) for r in client.train_stats)
                 band_state = getattr(client, 'cnn_band_state', None)
                 if band_state is not None:
@@ -317,7 +331,8 @@ class FedMultiGroupProj(Server):
             if not avg_proto.enabled(self.args) and not post_proto.enabled(self.args):self.group_evidence.collect(loop, self.global_model_set, self.clients)
             if not avg_proto.enabled(self.args) and not post_proto.enabled(self.args) and phase=='grouped' and loop == self.group_protocol['formation_loop_round']:
                 self._initialize_groups()
-            after = cnn_epoch.observe(self, 'post', evaluated, epoch_enabled)
+            after = (participation.observe(self, 'post') if self.partial_join else
+                     cnn_epoch.observe(self, 'post', evaluated, epoch_enabled))
             if epoch_enabled:
                 for cid in self.args.multi_cnn_epoch_eval_client_ids:
                     self.cnn_epoch_tests.extend(self.clients[cid].cnn_epoch_tests)
@@ -362,6 +377,8 @@ class FedMultiGroupProj(Server):
                     sampled_pre_post_seconds=self.cnn_endpoint_seconds if epoch_enabled else None,
                     cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated(self.device) if track_cuda else None,
                     cuda_peak_reserved_bytes=torch.cuda.max_memory_reserved(self.device) if track_cuda else None)
+            if self.partial_join:
+                round_record.update(participation.snapshot(self))
             self.round_records.append(round_record)
             # Durable, lightweight per-round records; no model tensors in logs.
             from common.experiment import jsonable
